@@ -1,0 +1,21 @@
+[package]
+name = "seat-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+server = ["dep:async-io", "dep:async-lock", "dep:futures-lite"]
+
+[dependencies]
+async-io = { workspace = true, optional = true }
+async-lock = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }
+libc.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

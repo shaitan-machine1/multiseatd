@@ -1,0 +1,12 @@
+[package]
+name = "lib-seat-power"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[lib]
+name = "seat_power"
+[dependencies]
+dbus.workspace = true
+libc.workspace = true
+lib-seat-context.workspace = true

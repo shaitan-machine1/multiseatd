@@ -1,0 +1,30 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node name="/org/SGLogin/SeatContextd">
+  <interface name="org.SGLogin.SeatContextd.Manager">
+    <method name="CreateContext">
+      <arg name="seat" type="s" direction="in"/>
+      <arg name="vt" type="u" direction="in"/>
+      <arg name="authority" type="h" direction="out"/>
+      <arg name="context_id" type="s" direction="out"/>
+    </method>
+    <method name="ActivateContext"><arg name="context_id" type="s" direction="in"/></method>
+    <method name="DeactivateContext"><arg name="context_id" type="s" direction="in"/></method>
+    <method name="MoveToForeground"><arg name="context_id" type="s" direction="in"/></method>
+    <method name="RemoveContext"><arg name="authority" type="h" direction="in"/></method>
+    <method name="RemoveContextById"><arg name="context_id" type="s" direction="in"/></method>
+    <method name="OpenConnection">
+      <arg name="service" type="s" direction="in"/><arg name="authority" type="h" direction="in"/><arg name="payload" type="ay" direction="in"/>
+      <arg name="connection_id" type="s" direction="out"/><arg name="connection" type="h" direction="out"/>
+    </method>
+    <method name="OpenAccess">
+      <arg name="service" type="s" direction="in"/><arg name="authority" type="h" direction="in"/><arg name="payload" type="ay" direction="in"/>
+      <arg name="access_id" type="s" direction="out"/>
+    </method>
+    <method name="CloseAccess"><arg name="service" type="s" direction="in"/><arg name="authority" type="h" direction="in"/><arg name="access_id" type="s" direction="in"/></method>
+    <method name="GetContext"><arg name="context_id" type="s" direction="in"/><arg name="facts" type="(ssuutbbb)" direction="out"/></method>
+    <method name="GetSeatMetadata"><arg name="context_id" type="s" direction="in"/><arg name="seat" type="s" direction="out"/><arg name="vt" type="u" direction="out"/></method>
+    <method name="GetContextByMasterPid"><arg name="seat" type="s" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="start_time" type="t" direction="in"/><arg name="facts" type="(ssuutbbb)" direction="out"/></method>
+    <method name="ListContexts"><arg name="contexts" type="a(ssuutbbb)" direction="out"/></method>
+    <signal name="StateChanged"><arg name="revision" type="t"/></signal>
+  </interface>
+</node>

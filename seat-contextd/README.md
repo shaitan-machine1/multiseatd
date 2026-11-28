@@ -1,0 +1,49 @@
+# seat-contextd
+
+All-seat context authority, authenticated master lifetime, active-context policy
+and Linux VT coordination for SGLogin. Devices and power effects belong to
+independent configured subdaemons. This repository does not implement a seatd
+replacement, session containment or a user-service manager.
+
+The system-bus API is `org.SGLogin.SeatContextd` at `/org/SGLogin/SeatContextd`,
+interface `org.SGLogin.SeatContextd.Manager`. See [API](docs/API.md) and the
+[canonical XML](crates/lib-seat-context/dbus/org.SGLogin.SeatContextd.Manager.xml).
+
+## Build and test
+
+Dependencies: Rust 1.88+, a C compiler, pkg-config and libdbus development headers.
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo build --workspace --release
+```
+
+`make sdk PREFIX=/usr DESTDIR=<staging-directory>` stages the C SDK without
+running or configuring a service. C consumers use `pkg-config lib-seat-context`.
+No implicit cross-checkout dependencies or SDK-owned executor/thread exist.
+
+The daemon requires root. No VT is claimed by default: explicitly configure a
+disjoint `--vts` set for the compiled VT-bound seat (`seat0`). Other seat-prefixed
+names are non-VT, including empty seats. Never claim recovery terminals or run
+this daemon on real devices as a substitute for isolated source tests.
+
+`--bus-address`, `--manifest-directory` and `--lock-file` select explicit private
+test fixtures. Normal defaults use the system bus, `/etc/seat-contextd/manifest`
+and `/run/seat-contextd.lock`. Manifests contain protected root-owned control socket
+paths, not programs or client-facing sockets. Service absence does not prevent
+context-daemon startup.
+
+## Components
+
+- `lib-seat-context`: synchronous Rust API and the C `seat_context_open_seatd()`
+  bootstrap. Trusted services retain their authority FD and environment variable.
+- `seat-control`: bounded native control codec, SCM_RIGHTS transport and reusable
+  shadow-context lifecycle; optional server-side async integration, no VT policy.
+- `linux-vt`: explicitly owned native VT thread and terminal lifecycle.
+- `seat-wrapper`: only `without-seat`, a synchronous sanitation exec worker;
+  not a sandbox and not a revocation mechanism for UID ACLs or existing FDs.
+
+Code extracted from Multiseatd retains its provenance in [SOURCE.md](SOURCE.md).
+New project code is GPL-3.0-only; preserve the notices of imported code.

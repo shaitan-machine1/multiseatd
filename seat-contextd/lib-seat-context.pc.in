@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: lib-seat-context
+Description: Synchronous native SGLogin context and libseat bootstrap SDK
+Version: 0.1.0
+Libs: -L${libdir} -lseat_context
+Cflags: -I${includedir}

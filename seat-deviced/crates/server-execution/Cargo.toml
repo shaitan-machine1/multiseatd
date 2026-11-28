@@ -1,0 +1,15 @@
+[package]
+name = "server-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+server-test = { path = "../server-test" }
+async-channel.workspace = true
+async-lock.workspace = true
+async-io.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+futures-lite.workspace = true

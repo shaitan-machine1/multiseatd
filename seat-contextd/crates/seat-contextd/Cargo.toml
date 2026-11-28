@@ -1,0 +1,26 @@
+[package]
+name = "seat-contextd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+async-executor.workspace = true
+async-io.workspace = true
+async-lock.workspace = true
+clap.workspace = true
+dbus = { workspace = true, features = ["futures"] }
+futures-channel.workspace = true
+futures-lite.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+lib-seat-context.workspace = true
+linux-vt = { path = "../linux-vt" }
+nix.workspace = true
+seat-control = { workspace = true, features = ["server"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

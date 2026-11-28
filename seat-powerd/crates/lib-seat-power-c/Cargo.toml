@@ -1,0 +1,12 @@
+[package]
+name = "lib-seat-power-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[lib]
+name = "seat_power"
+crate-type = ["cdylib", "rlib"]
+[dependencies]
+power-core = { package = "lib-seat-power", path = "../lib-seat-power" }
+libc.workspace = true

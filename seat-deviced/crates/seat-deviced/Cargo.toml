@@ -1,0 +1,29 @@
+[package]
+name = "seat-deviced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+test-support = ["dev-acl/test-support", "dev-broker/test-support"]
+
+[dependencies]
+async-channel.workspace = true
+async-executor.workspace = true
+async-io.workspace = true
+async-lock.workspace = true
+futures-lite.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+dev-acl.workspace = true
+dev-broker.workspace = true
+seat-udev.workspace = true
+server-execution.workspace = true
+seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d0c41606dce1d0987668a1fa30467b6b2fb820d6", features = ["server"] }
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

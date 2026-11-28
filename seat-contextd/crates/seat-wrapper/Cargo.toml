@@ -1,0 +1,11 @@
+[package]
+name = "seat-wrapper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+lib-seat-context.workspace = true
+libc.workspace = true

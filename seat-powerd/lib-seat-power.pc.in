@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: lib-seat-power
+Description: Synchronous native SGLogin power and observer C SDK
+Version: 0.1.0
+Libs: -L${libdir} -lseat_power
+Cflags: -I${includedir}

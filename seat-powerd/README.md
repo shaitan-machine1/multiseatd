@@ -1,0 +1,83 @@
+# seat-powerd
+
+Independent native power, FD inhibition, root physical-event policy and kernel
+backlights. No session inventory, idle manager, authentication, hibernation,
+login1 compatibility or desktop termination API is provided.
+
+## Build and validate
+
+Rust 1.88+, pkg-config, libdbus and libudev development libraries are required.
+Cross-repository libraries use exact published revisions in Cargo.toml.
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace --examples
+tests/private-bus.sh
+```
+
+The private-bus probe uses isolated user/network namespaces, recording machine
+effects and disposable backlight/kernel files. Missing prerequisites exit 77.
+It never starts the native hardware daemon, touches real sysfs or invokes init.
+These results do not certify actual suspend, low-power residency or physical
+hardware. `make sdk DESTDIR=<staging-directory>` stages the separate C shared
+library and header; C/C++ consumers use `pkg-config lib-seat-power`.
+
+## APIs and authority
+
+Canonical [D-Bus XML](crates/lib-seat-power/dbus/org.SGLogin.SeatPowerd.xml) belongs
+to the Rust SDK. Public observation uses `org.SGLogin.SeatPowerd.Observer` at
+`/org/SGLogin/SeatPowerd`: read-only standard properties, Can* queries and
+PrepareForSleep/PrepareForShutdown(bool) signals require no authority FD.
+
+Ordinary effect/inhibitor clients register their own exact process through
+seat-contextd and use `org.SGLogin.SeatPowerd.Access` at their returned access
+path. Context IDs/path names are not credentials. Every call authenticates its
+unique sender with a bus ProcessFD and checks exact PID/start time/liveness.
+Disabled contexts retain power authorization; access/context/process loss
+releases their local resources but does not cancel accepted machine operations.
+
+UID0 uses `org.SGLogin.SeatPowerd.System` at `/org/SGLogin/SeatPowerd/System`
+without a context, including explicit block override for battery safety. This
+check applies even when addressed through a different alias or unique bus name.
+Root inhibitors follow their returned FD lifetime, not desktop context lifetime.
+
+`lib-seat-power` is the synchronous Rust implementation. `lib-seat-power-c` is
+only its C ABI, installed as libseat_power.so and seat-power.h. Neither starts a
+thread/executor or retries an operation. Caller loops must dispatch regularly,
+including messages buffered by synchronous calls (not just socket readability).
+Construction subscribes before registration/query; inspect the initial snapshot.
+Trusted services retain their CLOEXEC authority FD/environment; temporary library
+duplicates do not consume it. Reconnect explicitly after owner/control loss.
+
+## Preparation and policy
+
+Only suspend/poweroff/reboot and block/delay `sleep`, `shutdown` or canonical
+`sleep:shutdown` inhibition are supported. One operation is admitted at a time.
+Accepted means server ownership, not completed sleep. Matching new inhibitors
+are rejected during preparation. Delay is bounded (default 5s, maximum 60s).
+False signals mean preparation ended/rearm, not proof of successful sleep.
+Post-acceptance backend failure logs and resets preparation. A successful init
+handoff remains preparing until init stops the daemon; no false result is made up.
+
+The native daemon requires root and a protected control socket parent. Root-owned
+service argv selects `--power-key`, `--sleep-key`, `--lid` actions (ignore, suspend,
+poweroff, reboot); all default to ignore. Configure deliberately only after target
+validation. Unknown hardware state suppresses automatic actions. Desktops must
+not run competing automatic key/lid system actions. No idle or handle-* inhibitor
+is accepted. The control socket defaults to `/run/seat-powerd/control.sock`.
+
+Suspend uses kernel mem, optional kernel-default/s2idle/deep, and one wakeup-count
+attempt. Poweroff/reboot use the fixed orderly s6-linux-init adapter only when
+its path/ownership and /sbin/init identity pass checks. No forced syscalls,
+systemd/elogind/vendor hook scan, session teardown or arbitrary request argv.
+Actual target acceptance/installation is separate from source work.
+
+Backlight IDs are authorized current kernel identities scoped to the access's
+seat, not caller paths or assumed Wayland connector names. Hotplug/assignment
+changes invalidate obsolete IDs. DDC/CI, keyboard backlights and battery data
+remain outside this API; empty kernel enumeration is normal.
+
+New project code is GPL-3.0-only. Existing consumers retain their notices/licenses;
+distributing combined builds must satisfy all applicable licensing obligations.

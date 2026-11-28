@@ -1,0 +1,360 @@
+//! Explicit server-side asynchronous transport integration. Never used to create
+//! a runtime in a synchronous SDK. Application resources are not inventoried here.
+use crate::{Frame, Operation, Status, transport::Framed};
+use async_io::{Async, Timer};
+use async_lock::Mutex;
+use futures_lite::future;
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    io,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
+    },
+    path::{Component, Path, PathBuf},
+    time::Instant,
+};
+use uuid::Uuid;
+
+pub async fn deadline<T>(at: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    if at <= Instant::now() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control deadline expired before admission",
+        ));
+    }
+    future::or(work, async move {
+        Timer::at(at).await;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control deadline expired",
+        ))
+    })
+    .await
+}
+
+pub struct Socket {
+    framed: Framed,
+    ready: Async<OwnedFd>,
+}
+impl Socket {
+    pub fn new(stream: UnixStream) -> io::Result<Self> {
+        let framed = Framed::new(stream)?;
+        let ready = Async::new(framed.as_fd().try_clone_to_owned()?)?;
+        Ok(Self { framed, ready })
+    }
+    pub async fn send(&mut self, frame: Frame) -> io::Result<()> {
+        self.framed.queue(frame)?;
+        while !self.framed.flush()? {
+            self.ready.writable().await?;
+        }
+        Ok(())
+    }
+    pub async fn receive(&mut self) -> io::Result<Frame> {
+        loop {
+            if let Some(frame) = self.framed.receive()? {
+                return Ok(frame);
+            }
+            self.ready.readable().await?;
+        }
+    }
+    pub async fn exchange(&mut self, request: Frame) -> io::Result<Frame> {
+        let id = request.request_id;
+        let opcode = request.opcode;
+        self.send(request).await?;
+        let reply = self.receive().await?;
+        if !reply.reply || reply.request_id != id || reply.opcode != opcode {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "uncorrelated control reply",
+            ));
+        }
+        Ok(reply)
+    }
+}
+struct Association {
+    socket: Socket,
+    contexts: BTreeSet<Uuid>,
+    next: u64,
+}
+impl Association {
+    async fn call(&mut self, operation: &Operation) -> io::Result<Frame> {
+        let id = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("request ID exhausted"))?;
+        self.socket.exchange(Frame::request(id, operation)?).await
+    }
+}
+struct Session<'a> {
+    association: &'a mut Option<Association>,
+    armed: bool,
+}
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.association.take();
+        }
+    }
+}
+/// One root-authenticated configured service association, shared across seats.
+/// Serialization is transport-local, not a global context policy lock. Any
+/// cancellation after transport admission discards the association, never leaving
+/// an unmatched reply for the next caller. No business operation is auto-retried.
+pub struct Client {
+    path: PathBuf,
+    association: Mutex<Option<Association>>,
+}
+impl Client {
+    pub fn from_manifest(directory: &Path, service: &str) -> io::Result<Self> {
+        if service.is_empty()
+            || service.len() > 63
+            || !service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid service manifest name",
+            ));
+        }
+        root_directory(directory)?;
+        let path = directory.join(service);
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe service manifest",
+            ));
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        (&mut file).take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest exceeds bound",
+            ));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "manifest is not UTF-8"))?;
+        let endpoint = text.strip_suffix('\n').unwrap_or(text);
+        if endpoint.is_empty()
+            || endpoint.chars().any(char::is_control)
+            || !Path::new(endpoint).is_absolute()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest must contain one absolute socket path",
+            ));
+        }
+        Ok(Self {
+            path: PathBuf::from(endpoint),
+            association: Mutex::new(None),
+        })
+    }
+    pub async fn request(
+        &self,
+        operation: Operation,
+        seat: &str,
+        enabled: bool,
+        at: Instant,
+    ) -> io::Result<Frame> {
+        // Expired unadmitted lock waits never introduce contexts or run work later.
+        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
+        let mut session = Session {
+            association: &mut guard,
+            armed: true,
+        };
+        let result = deadline(at, async {
+            if session.association.is_none() {
+                let parent = self.path.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no parent")
+                })?;
+                root_directory(parent)?;
+                // Local Unix connect performs no peer application work. Authenticate
+                // after connect; protected parents prevent unprivileged substitution.
+                let stream = UnixStream::connect(&self.path)?;
+                *session.association = Some(Association {
+                    socket: Socket::new(stream)?,
+                    contexts: BTreeSet::new(),
+                    next: 1,
+                });
+            }
+            let association = session
+                .association
+                .as_mut()
+                .expect("association initialized");
+            let context = operation.context();
+            if !association.contexts.contains(&context) {
+                if association.contexts.len() >= crate::MAX_CONTEXTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "shadow context limit",
+                    ));
+                }
+                let opened = association
+                    .call(&Operation::OpenContext {
+                        context,
+                        seat: seat.into(),
+                        enabled,
+                    })
+                    .await?;
+                if opened.status != Status::Success {
+                    return Ok(opened);
+                }
+                if !opened.payload.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected context-open reply data",
+                    ));
+                }
+                association.contexts.insert(context);
+            }
+            let closing = matches!(operation, Operation::CloseContext(_));
+            let reply = association.call(&operation).await?;
+            if closing && reply.status == Status::Success {
+                association.contexts.remove(&context);
+            }
+            Ok(reply)
+        })
+        .await;
+        // Only a correlated, fully decoded result leaves this association usable.
+        if result.is_ok() {
+            session.armed = false;
+        }
+        result
+    }
+    /// State changes apply only to already-introduced contexts. Never connect to
+    /// an absent service just because a context changes policy.
+    pub async fn update_if_attached(&self, operation: Operation, at: Instant) -> io::Result<()> {
+        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
+        let Some(association) = guard.as_ref() else {
+            return Ok(());
+        };
+        if !association.contexts.contains(&operation.context()) {
+            return Ok(());
+        }
+        let mut session = Session {
+            association: &mut guard,
+            armed: true,
+        };
+        let reply = deadline(at, session.association.as_mut().unwrap().call(&operation)).await?;
+        session.armed = false;
+        if reply.status != Status::Success {
+            return Err(io::Error::other(format!(
+                "context transition failed: {:?}: {}",
+                reply.status,
+                String::from_utf8_lossy(&reply.payload)
+            )));
+        }
+        if !reply.payload.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected transition reply data",
+            ));
+        }
+        Ok(())
+    }
+    /// Cleanup must not lazily reconnect or introduce a context just to close it.
+    pub async fn close_if_attached(&self, context: Uuid, at: Instant) -> io::Result<()> {
+        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
+        let Some(association) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !association.contexts.contains(&context) {
+            return Ok(());
+        }
+        let mut session = Session {
+            association: &mut guard,
+            armed: true,
+        };
+        let reply = deadline(
+            at,
+            session
+                .association
+                .as_mut()
+                .unwrap()
+                .call(&Operation::CloseContext(context)),
+        )
+        .await?;
+        session.armed = false;
+        if reply.status != Status::Success {
+            return Err(io::Error::other(format!(
+                "close_context failed: {:?}: {}",
+                reply.status,
+                String::from_utf8_lossy(&reply.payload)
+            )));
+        }
+        session
+            .association
+            .as_mut()
+            .unwrap()
+            .contexts
+            .remove(&context);
+        Ok(())
+    }
+}
+/// Reject symlinked, relative, group/world-writable or non-root directory chains.
+/// Seat names never enter this path. No root-trusted symlink policy is implicit.
+pub fn root_directory(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected absolute trusted directory",
+        ));
+    }
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                current.push(name);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "noncanonical trusted directory",
+                ));
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&current)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe root directory chain",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expired_work_does_not_run() {
+        let ran = std::cell::Cell::new(false);
+        let result = future::block_on(deadline(Instant::now(), async {
+            ran.set(true);
+            Ok(())
+        }));
+        assert!(result.is_err());
+        assert!(!ran.get());
+    }
+    #[test]
+    fn unsafe_directory_chains_are_rejected() {
+        assert!(root_directory(Path::new("relative")).is_err());
+        assert!(root_directory(Path::new("/tmp")).is_err());
+        assert!(root_directory(Path::new("/../etc")).is_err());
+    }
+}

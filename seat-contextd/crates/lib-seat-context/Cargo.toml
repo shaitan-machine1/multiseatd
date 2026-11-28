@@ -1,0 +1,19 @@
+[package]
+name = "lib-seat-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "seat_context"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+dbus.workspace = true
+libc.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+nix.workspace = true
+tempfile = "3"
