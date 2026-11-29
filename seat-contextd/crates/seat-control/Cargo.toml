@@ -14,7 +14,6 @@ async-lock = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 libc.workspace = true
 nix.workspace = true
-thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

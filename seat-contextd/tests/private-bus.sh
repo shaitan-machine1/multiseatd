@@ -1,9 +1,9 @@
 #!/bin/sh
 # Entire fixture runs in private user/mount/PID/network namespaces. No host bus,
-# PAM, VT, device, ACL, cgroup, service or machine power effects are accessed.
+# PAM, VT, physical-device, ACL, cgroup, service or machine power effects are accessed.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-for tool in unshare mount chroot dbus-daemon; do
+for tool in unshare mount chroot dbus-daemon readlink; do
     command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: missing $tool" >&2; exit 77; }
 done
 unshare -Ur true 2>/dev/null || { echo 'SKIP: user namespaces unavailable' >&2; exit 77; }
@@ -17,6 +17,10 @@ probe=${SEAT_CONTEXTD_TEST_PROBE:-$repo/target/debug/examples/contract-probe}
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/seat-contextd-private.XXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT HUP INT TERM
 status=0
+SEAT_CONTEXTD_FIXTURE_PARENT_MNT="$(readlink /proc/self/ns/mnt)" \
+SEAT_CONTEXTD_FIXTURE_PARENT_NET="$(readlink /proc/self/ns/net)" \
+SEAT_CONTEXTD_FIXTURE_PARENT_PID="$(readlink /proc/self/ns/pid)" \
+SEAT_CONTEXTD_FIXTURE_PARENT_USER="$(readlink /proc/self/ns/user)" \
 unshare --user --map-root-user --mount --pid --fork --net \
     /bin/sh "$repo/tests/fixtures/private-bus-root.sh" "$fixture" "$daemon" "$probe" || status=$?
 [ "$status" != 77 ] || {

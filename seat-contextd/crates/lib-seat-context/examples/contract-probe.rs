@@ -117,9 +117,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_err();
     // The mount-isolated fixture has protected root-owned manifest ancestors;
     // the userns-only fallback deliberately has no usable manifest directory.
-    assert!(
-        matches!(denied.name(), Some(name) if name == ErrorKind::NotFound.name() || name == ErrorKind::NotAuthorized.name())
-    );
+    let expected = if address.starts_with("unix:path=/fixture/") {
+        ErrorKind::NotFound // protected manifest directory was actually usable
+    } else {
+        ErrorKind::NotAuthorized // userns fallback has no protected root tree
+    };
+    assert_eq!(denied.name(), Some(expected.name()));
     client.remove_context(context.as_fd())?;
     client.remove_context(duplicate.as_fd())?;
     assert_eq!(

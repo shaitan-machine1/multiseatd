@@ -3,13 +3,29 @@
 set -eu
 [ "$(id -u)" = 0 ] || exit 77
 [ "$#" = 3 ] || exit 1
+# Refuse accidental direct root execution before creating paths or mounting.
+# Baselines come from the launcher before unshare, not from namespace PID 1.
+isolated() {
+    [ -n "$2" ] && [ "$(readlink "/proc/self/ns/$1")" != "$2" ] || {
+        printf 'SKIP: fixture requires a new %s namespace\n' "$1" >&2
+        exit 77
+    }
+}
+isolated mnt "${SEAT_CONTEXTD_FIXTURE_PARENT_MNT:-}"
+isolated net "${SEAT_CONTEXTD_FIXTURE_PARENT_NET:-}"
+isolated pid "${SEAT_CONTEXTD_FIXTURE_PARENT_PID:-}"
+isolated user "${SEAT_CONTEXTD_FIXTURE_PARENT_USER:-}"
 root=$1/root
-mkdir -p "$root/usr" "$root/proc" "$root/fixture/manifests" "$root/etc"
+mkdir -p "$root/usr" "$root/proc" "$root/dev" "$root/fixture/manifests" "$root/etc"
 chmod 700 "$root/fixture" "$root/fixture/manifests"
 mount --make-rprivate / || exit 77
 mount --bind /usr "$root/usr" || exit 77
 mount -o remount,bind,ro "$root/usr" || exit 77
 mount -t proc proc "$root/proc" || exit 77
+# libdbus initializes standard streams through /dev/null even with redirected
+# logs. Expose only this standard sink, never a host device tree or physical node.
+touch "$root/dev/null"
+mount --bind /dev/null "$root/dev/null" || exit 77
 ln -s usr/lib "$root/lib"
 ln -s usr/lib "$root/lib64"
 ln -s usr/bin "$root/bin"
