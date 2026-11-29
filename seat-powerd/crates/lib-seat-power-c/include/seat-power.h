@@ -6,7 +6,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Process-affine, synchronous, NOT thread-safe. No worker thread/executor.
+/* Process-affine, synchronous, NOT thread-safe. Serialize calls on the owning
+ * event-loop thread; never use/free an inherited client after fork (exec/_exit).
+ * No worker thread/executor.
  * All calls return 0 on success, -1 on error unless documented otherwise.
  * Error strings belong to the client until its next call; never free them.
  * Returned inhibitor FDs belong to caller: close final duplicate to release.
@@ -58,8 +60,11 @@ int seat_power_inhibit(seat_power_client *client, const char *what, const char *
                        const char *why, const char *mode, int *fd);
 int seat_power_snapshot_get(seat_power_client *client, seat_power_snapshot *snapshot);
 /* Caller integrates descriptor/events with poll/Qt QSocketNotifier/etc. dispatch
- * drains a bounded batch and invokes callbacks synchronously. No callbacks from
- * other methods. Never destroy/reenter client inside callback. */
+ * drains at most 128 messages and invokes callbacks synchronously. Also dispatch
+ * after synchronous calls and regularly while idle: messages buffered by libdbus
+ * need no new kernel readability edge, and one batch may leave more buffered.
+ * No callbacks from other methods. Callbacks may call other client methods (e.g.
+ * rearm an inhibitor), but must not destroy the client or recursively dispatch. */
 int seat_power_poll_fd(seat_power_client *client);
 int seat_power_poll_events(seat_power_client *client);
 int seat_power_dispatch(seat_power_client *client, seat_power_event_callback callback, void *userdata);

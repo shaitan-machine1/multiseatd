@@ -14,8 +14,8 @@ libc = "0.2"
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
 lib-seat-power = { path = "crates/lib-seat-power" }
-lib-seat-context = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d0c41606dce1d0987668a1fa30467b6b2fb820d6" }
-seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d0c41606dce1d0987668a1fa30467b6b2fb820d6", features = ["server"] }
+lib-seat-context = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d32fec9b5259f3eddf53c78fe4545226177c21ce" }
+seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d32fec9b5259f3eddf53c78fe4545226177c21ce", features = ["server"] }
 seat-udev = { git = "https://github.com/shaitan-machine1/seat-deviced", rev = "9228f6068dbaa46a20e37cb1e98f2609af048a5d" }
 
 [profile.release]
