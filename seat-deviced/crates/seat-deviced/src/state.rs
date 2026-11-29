@@ -85,10 +85,12 @@ struct Context {
     accesses: BTreeMap<Uuid, u32>,
 }
 impl Context {
-    fn permission(&self) -> Permit {
+    fn permission(&self, discovery: Arc<AtomicBool>) -> Permit {
         let lease = self.lease.clone();
         let alive = self.alive.clone();
-        Permit::with_lifetime(move || lease.is_alive() && alive.load(Ordering::Acquire))
+        Permit::with_lifetime(move || {
+            lease.is_alive() && alive.load(Ordering::Acquire) && discovery.load(Ordering::Acquire)
+        })
     }
 }
 struct Seat {
@@ -282,6 +284,21 @@ impl State {
         alive: Arc<AtomicBool>,
         operation: Operation,
     ) -> Result<Outcome, Failure> {
+        if !self.discovery.is_healthy()
+            && matches!(
+                &operation,
+                Operation::OpenContext { .. }
+                    | Operation::OpenConnection { .. }
+                    | Operation::OpenAccess { .. }
+                    | Operation::EnableContext(_)
+            )
+        {
+            return Err(Failure {
+                status: Status::Stopping,
+                detail: "device discovery owner unavailable".into(),
+                fatal: true,
+            });
+        }
         match operation {
             Operation::OpenContext {
                 context,
@@ -305,7 +322,7 @@ impl State {
                     accesses: BTreeMap::new(),
                 };
                 if enabled {
-                    record.permit = Some(record.permission());
+                    record.permit = Some(record.permission(self.discovery.lifetime()));
                 }
                 self.records.insert(context, record);
                 self.rescan().await?;
@@ -424,7 +441,7 @@ impl State {
                 }
                 let seat = record.lease.seat.clone();
                 let keys = record.connections.keys().copied().collect();
-                let permission = record.permission();
+                let permission = record.permission(self.discovery.lifetime());
                 let record = self.records.get_mut(&context).unwrap();
                 record.enabled = true;
                 record.permit = Some(permission.clone());
@@ -452,8 +469,10 @@ impl State {
     fn demands(&mut self, seat: &str) -> io::Result<()> {
         let mut desired = BTreeSet::new();
         let mut lifetimes = Vec::new();
+        let discovery = self.discovery.lifetime();
         for context in self.records.values().filter(|context| {
-            context.lease.seat == seat
+            discovery.load(Ordering::Acquire)
+                && context.lease.seat == seat
                 && context.enabled
                 && context.lease.is_alive()
                 && context.alive.load(Ordering::Acquire)
@@ -472,9 +491,10 @@ impl State {
             acl.add_acl_grant(uid)?;
         }
         acl.set_lifetime(move || {
-            lifetimes
-                .iter()
-                .all(|(lease, alive)| lease.is_alive() && alive.load(Ordering::Acquire))
+            discovery.load(Ordering::Acquire)
+                && lifetimes
+                    .iter()
+                    .all(|(lease, alive)| lease.is_alive() && alive.load(Ordering::Acquire))
         });
         Ok(())
     }

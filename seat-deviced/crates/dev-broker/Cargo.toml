@@ -18,7 +18,7 @@ server-execution.workspace = true
 futures-util.workspace = true
 async-io.workspace = true
 futures-lite.workspace = true
-async-executor.workspace = true
 
 [dev-dependencies]
+async-executor.workspace = true
 tempfile = "3"

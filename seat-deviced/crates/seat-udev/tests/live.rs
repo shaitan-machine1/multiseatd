@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "requires explicit authorization for read-only live udev inventory"]
 fn monitor_first_context_respects_real_device_initialization() {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;

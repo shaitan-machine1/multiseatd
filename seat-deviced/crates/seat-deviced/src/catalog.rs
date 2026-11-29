@@ -107,10 +107,21 @@ impl Node {
             epoch: Permit::new(),
         })
     }
-    #[cfg(test)]
-    pub fn fixture(path: &Path, seat: &str, key: &str) -> Self {
-        let pin = Arc::new(PinnedNode::open(path).unwrap());
-        Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_file(path: &Path, seat: &str, key: &str) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        seat_udev::SeatName::parse(seat.to_owned()).map_err(io::Error::other)?;
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "fixture requires a disposable regular file, no links/devices",
+            ));
+        }
+        let pin = Arc::new(PinnedNode::open(path)?);
+        if pin.identity() != dev_acl::NodeIdentity::from_metadata(&metadata)? {
+            return Err(io::Error::other("fixture identity changed"));
+        }
+        Ok(Self {
             seat: seat.into(),
             spec: NodeSpec {
                 key: key.into(),
@@ -122,7 +133,11 @@ impl Node {
             },
             broker: None,
             epoch: Permit::new(),
-        }
+        })
+    }
+    #[cfg(test)]
+    pub fn fixture(path: &Path, seat: &str, key: &str) -> Self {
+        Self::fixture_file(path, seat, key).unwrap()
     }
 }
 #[derive(Default)]
@@ -231,5 +246,29 @@ impl DeviceView for View {
                 && next.key == node.key
                 && next.identity == node.identity
         })
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+    #[test]
+    fn fixture_accepts_only_unlinked_regular_files_and_valid_seats() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("node");
+        std::fs::write(&path, b"disposable").unwrap();
+        let node = Node::fixture_file(&path, "seat-test", "test").unwrap();
+        assert!(node.broker.is_none());
+        assert!(Node::fixture_file(&path, "invalid", "test").is_err());
+        let link = root.path().join("symlink");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Node::fixture_file(&link, "seat-test", "test").is_err());
+        std::fs::hard_link(&path, root.path().join("hardlink")).unwrap();
+        assert!(Node::fixture_file(&path, "seat-test", "test").is_err());
+        assert!(Node::fixture_file(root.path(), "seat-test", "test").is_err());
+        let fifo = root.path().join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(Node::fixture_file(&fifo, "seat-test", "test").is_err());
     }
 }

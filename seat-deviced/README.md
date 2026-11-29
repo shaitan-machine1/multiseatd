@@ -20,7 +20,19 @@ cargo build --workspace --release
 Never run the native daemon on host devices for a source test. Unit fixtures own
 only disposable paths; synthetic device I/O is test-feature-only. Real DRM/input/
 VT acceptance requires separately authorized hardware testing. Source tests do
-not certify physical revocation after an uncatchable crash.
+not certify physical revocation after an uncatchable crash. The read-only live
+udev inventory probe is ignored by default; running it explicitly also requires
+separate authorization for the target's live device inventory.
+
+For explicitly authorized disposable root-namespace integration fixtures only,
+`--features test-support` adds `--fixture-root ABSOLUTE_PATH`. That protected,
+root-owned directory contains an `inventory` of `seat-name<TAB>basename` lines
+and caller-created regular files. Symlinks, hard links and special files are
+rejected. This replaces discovery entirely: no monitor, udev scan or brokered
+hardware is admitted, including the synthetic `/dev/null` opening. Real ACL
+operations apply only to the pinned disposable files. Do not ship this feature
+in production packages; missing namespace/root-runner prerequisites are skips,
+not evidence that the integration passed.
 
 ## Native contract
 
@@ -44,6 +56,8 @@ Inventories exist only while a seat has shadow contexts. Monitor-before-enumerat
 reconciliation handles add/remove/change, path replacement and assignment moves.
 All old broker/ACL withdrawal precedes any new destination grant, including moves
 out of tracked seats. No manual refresh/flush stage is part of the workflow.
+Discovery-owner loss fences broker/ACL admission immediately and triggers finite
+best-effort shutdown; it never silently leaves a stale inventory serving requests.
 
 Primary DRM, evdev and supported hidraw are brokered; render/DDC/uaccess devices
 use direct ACL demands. ACL removal cannot revoke existing descriptors or isolate

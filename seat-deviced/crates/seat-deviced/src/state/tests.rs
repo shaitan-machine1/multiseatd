@@ -25,6 +25,87 @@ fn acl(path: &std::path::Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 #[test]
+fn discovery_loss_fences_permissions_rejects_creation_and_clears_acls() {
+    let executor = Arc::new(async_executor::Executor::new());
+    let run = executor.clone();
+    server_execution::block_on(run.run(async move {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture-node");
+        std::fs::write(&path, b"disposable").unwrap();
+        let node = Node::fixture(&path, "seat-a", "fixture");
+        let (events, incoming) = async_channel::bounded(128);
+        let discovery = Discovery::fixture(Arc::new(Mutex::new(vec![node])));
+        let health = discovery.lifetime();
+        let mut state = State::new(
+            discovery,
+            Arc::new(Effects::new(2).unwrap()),
+            executor,
+            events.clone(),
+        );
+        let association = Association(1);
+        let context = Uuid::now_v7();
+        let alive = alive();
+        state
+            .operate(
+                association,
+                alive.clone(),
+                Operation::OpenContext {
+                    context,
+                    seat: "seat-a".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .operate(
+                association,
+                alive.clone(),
+                Operation::OpenAccess {
+                    context,
+                    requester: requester(),
+                    payload: acl_payload(20001),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(acl(&path).contains("user:20001:rw-"));
+        let permission = state.records[&context].permit.as_ref().unwrap().child();
+        assert!(permission.is_open());
+        // Simulate native owner exit before the policy task sees EOF. All
+        // descendant broker permits and queued ACL work share this lifetime.
+        health.store(false, Ordering::Release);
+        assert!(!permission.is_open());
+        let error = state
+            .operate(
+                association,
+                alive.clone(),
+                Operation::OpenAccess {
+                    context,
+                    requester: requester(),
+                    payload: acl_payload(20002),
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, Status::Stopping);
+        assert!(error.fatal);
+        assert_eq!(state.records[&context].accesses.len(), 1);
+        state.reconcile_acls("seat-a").await.unwrap();
+        assert!(!acl(&path).contains("user:20001:"));
+        let (send, changes) = async_channel::bounded(1);
+        drop(send);
+        crate::forward_discovery(changes, events, health).await;
+        assert!(state.run(incoming).await.is_err());
+        assert!(!alive.load(Ordering::Acquire));
+        let contents = acl(&path);
+        assert!(!contents.contains("user:20001:"));
+        assert!(!contents.contains("user:20002:"));
+    }));
+}
+
+#[test]
 fn uid_schema_is_exact() {
     for bytes in [
         &[][..],
