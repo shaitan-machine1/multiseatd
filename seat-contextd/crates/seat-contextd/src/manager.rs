@@ -526,6 +526,12 @@ impl Manager {
         Ok(result)
     }
     /// Bounded read-side observation only; scheduled cleanup is separate.
+    pub fn observe_service_losses(&self) -> Result<()> {
+        for service in self.services() {
+            service.observe_disconnect().map_err(control_error)?;
+        }
+        Ok(())
+    }
     pub fn expired(&self) -> Result<Vec<ContextId>> {
         let mut state = self.state.lock().unwrap();
         let mut ids: BTreeSet<_> = state

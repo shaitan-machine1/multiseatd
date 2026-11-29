@@ -393,6 +393,80 @@ mod tests {
         assert!(a.receive().is_err());
     }
     #[test]
+    fn truncated_ancillary_owns_and_closes_every_installed_right() {
+        let (mut a, b) = pair();
+        let request = Frame::request(1, &Operation::CloseContext(Uuid::now_v7())).unwrap();
+        let (endpoint, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let rights = [endpoint.as_raw_fd(); 64];
+        sendmsg::<()>(
+            b.stream.as_raw_fd(),
+            &[IoSlice::new(&request.header().unwrap())],
+            &[ControlMessage::ScmRights(&rights)],
+            MsgFlags::MSG_NOSIGNAL,
+            None,
+        )
+        .unwrap();
+        drop(endpoint);
+        assert!(a.receive().is_err());
+        use std::io::Read;
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+    #[test]
+    fn partial_writes_transfer_rights_once_and_drop_temporary_endpoint() {
+        let (mut a, mut b) = pair();
+        let size = 2048i32;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    a.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const i32).cast(),
+                    size_of::<i32>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let request = Frame::request(
+            1,
+            &Operation::OpenConnection {
+                context: Uuid::now_v7(),
+                requester: crate::Requester {
+                    pid: 1,
+                    start_time: 1,
+                },
+                payload: vec![],
+            },
+        )
+        .unwrap();
+        let (endpoint, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let bytes = vec![42; crate::MAX_FRAME - crate::HEADER_LEN];
+        a.queue(
+            request
+                .response(Status::Success, bytes.clone(), Some(endpoint.into()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!a.flush().unwrap());
+        assert!(a.output.as_ref().unwrap().frame.descriptor.is_none());
+        let mut result = None;
+        for _ in 0..128 {
+            if let Some(frame) = b.receive().unwrap() {
+                result = Some(frame);
+                break;
+            }
+            a.flush().unwrap();
+        }
+        let received = result.expect("bounded frame completed after backpressure");
+        assert_eq!(received.payload, bytes);
+        assert!(received.descriptor.is_some());
+        drop(received);
+        use std::io::Read;
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+    #[test]
     fn eof_is_control_loss_not_success() {
         let (mut a, b) = pair();
         drop(b);

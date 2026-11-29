@@ -103,6 +103,7 @@ fn run(args: Args) -> io::Result<()> {
                     bus.changed(observed)?;
                     revision = observed;
                 }
+                manager.observe_service_losses().map_err(io::Error::other)?;
                 for id in manager.expired().map_err(io::Error::other)? {
                     if !cleanup.lock().unwrap().insert(id) {
                         continue;

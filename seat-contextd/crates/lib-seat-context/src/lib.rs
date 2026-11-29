@@ -52,11 +52,19 @@ impl SeatConnection {
     }
 }
 
+/// Caller-driven readiness; buffered messages require dispatch even without fd events.
+#[derive(Clone, Copy, Debug)]
+pub struct PollState {
+    pub fd: i32,
+    pub events: i16,
+    pub buffered: bool,
+}
 pub struct Client {
     connection: Connection,
     timeout: Duration,
     owner: String,
     creator: u32,
+    buffered: std::cell::Cell<bool>,
 }
 impl Client {
     pub fn system() -> Result<Self, dbus::Error> {
@@ -101,6 +109,7 @@ impl Client {
             timeout,
             owner,
             creator: std::process::id(),
+            buffered: std::cell::Cell::new(true),
         })
     }
     pub fn owner(&self) -> &str {
@@ -116,8 +125,25 @@ impl Client {
             Err(ErrorKind::NotAuthorized.error("SDK handle used after fork"))
         }
     }
+    pub fn verify_owner(&self) -> Result<(), dbus::Error> {
+        self.affine()?;
+        self.buffered.set(true);
+        let (current,): (String,) = bus_call(
+            &self.connection,
+            Instant::now() + self.timeout,
+            "GetNameOwner",
+            (BUS_NAME,),
+        )?;
+        if current != self.owner {
+            return Err(
+                ErrorKind::NotReady.error("seat-contextd owner changed; create a fresh client")
+            );
+        }
+        Ok(())
+    }
     fn call<A: AppendAll, R: ReadAll>(&self, member: &str, args: A) -> Result<R, dbus::Error> {
         self.affine()?;
+        self.buffered.set(true);
         let deadline = Instant::now() + self.timeout;
         let (current,): (String,) =
             bus_call(&self.connection, deadline, "GetNameOwner", (BUS_NAME,))?;
@@ -173,6 +199,12 @@ impl Client {
         let (id, descriptor): (String, dbus::arg::OwnedFd) =
             self.call("OpenConnection", (service, wire_fd(authority)?, payload))?;
         let descriptor = owned_fd(descriptor);
+        launch::inheritable(descriptor.as_fd(), false)
+            .map_err(|e| ErrorKind::NotReady.error(&e.to_string()))?;
+        if service == "seat-deviced" {
+            validate_root_stream(descriptor.as_fd())
+                .map_err(|e| ErrorKind::NotReady.error(&e.to_string()))?;
+        }
         Ok(SeatConnection {
             id: parse_id(&id)?,
             descriptor,
@@ -251,6 +283,13 @@ impl Client {
         }
         Ok(contexts)
     }
+    pub fn poll_state(&self) -> Result<PollState, dbus::Error> {
+        Ok(PollState {
+            fd: self.poll_fd()?,
+            events: self.poll_events()?,
+            buffered: self.buffered.get(),
+        })
+    }
     /// Borrow the bus descriptor for caller-owned poll integration.
     pub fn poll_fd(&self) -> Result<i32, dbus::Error> {
         self.affine()?;
@@ -269,8 +308,10 @@ impl Client {
             .read_write(Some(Duration::ZERO))
             .map_err(|_| ErrorKind::NotReady.error("bus disconnected"))?;
         let mut changed = false;
+        self.buffered.set(true);
         for _ in 0..128 {
             let Some(message) = channel.pop_message() else {
+                self.buffered.set(false);
                 break;
             };
             let sender = message.sender().map(|s| s.to_string()).unwrap_or_default();
@@ -398,6 +439,56 @@ pub fn authority_from_environment() -> io::Result<OwnedFd> {
     }
     launch::inheritable(original, false)?;
     original.try_clone_to_owned()
+}
+fn validate_root_stream(fd: BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    for (option, expected) in [
+        (libc::SO_TYPE, libc::SOCK_STREAM),
+        (libc::SO_DOMAIN, libc::AF_UNIX),
+    ] {
+        let mut value = 0i32;
+        let mut len = size_of::<i32>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                option,
+                (&mut value as *mut i32).cast(),
+                &mut len,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if value != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid seatd endpoint socket",
+            ));
+        }
+    }
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if peer.uid != 0 || peer.pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "seatd endpoint is not root-owned",
+        ));
+    }
+    Ok(())
 }
 fn parse_authority_number(value: &str) -> io::Result<i32> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {

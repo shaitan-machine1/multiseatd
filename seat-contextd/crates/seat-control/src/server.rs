@@ -47,6 +47,29 @@ impl Socket {
         let ready = Async::new(framed.as_fd().try_clone_to_owned()?)?;
         Ok(Self { framed, ready })
     }
+    pub fn idle_connection_lost(&self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut byte = 0u8;
+        let result = unsafe {
+            libc::recv(
+                self.ready.get_ref().as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if result >= 0 {
+            // EOF or unsolicited data while no request is outstanding both retire
+            // the association; no background callback/message protocol exists.
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected => Ok(true),
+            _ => Err(error),
+        }
+    }
     pub async fn send(&mut self, frame: Frame) -> io::Result<()> {
         self.framed.queue(frame)?;
         while !self.framed.flush()? {
@@ -161,6 +184,21 @@ impl Client {
             path: PathBuf::from(endpoint),
             association: Mutex::new(None),
         })
+    }
+    /// Nonblocking observation for the daemon's own control-loss source. Never
+    /// reads another in-flight request's reply or waits behind its transport lock.
+    pub fn observe_disconnect(&self) -> io::Result<bool> {
+        let Some(mut guard) = self.association.try_lock() else {
+            return Ok(false);
+        };
+        let Some(association) = guard.as_ref() else {
+            return Ok(false);
+        };
+        if association.socket.idle_connection_lost()? {
+            guard.take();
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub async fn request(
         &self,
