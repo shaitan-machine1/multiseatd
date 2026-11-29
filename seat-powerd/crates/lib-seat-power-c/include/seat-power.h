@@ -40,6 +40,11 @@ typedef void (*seat_power_event_callback)(void *userdata, int event, int active)
  * timeout_ms must be in 1..300000. Normal mode acquires its OWN process access. */
 int seat_power_client_new(int mode, const char *address, uint32_t timeout_ms,
                           seat_power_client **out, char **error);
+/* After a failed new/reconnect, on the SAME caller thread, 1 means no normal
+ * access could have been created (or the mode creates none). Otherwise 0:
+ * never automatically retry ambiguous creation/lost replies. Not effect retry
+ * permission, not a prediction of success; other calls leave this TLS hint alone. */
+int seat_power_last_connect_retryable(void);
 void seat_power_client_free(seat_power_client *client);
 void seat_power_string_free(char *string);
 const char *seat_power_last_error(const seat_power_client *client);

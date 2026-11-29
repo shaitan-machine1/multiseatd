@@ -23,6 +23,15 @@ It never starts the native hardware daemon, touches real sysfs or invokes init.
 These results do not certify actual suspend, low-power residency or physical
 hardware. `make sdk DESTDIR=<staging-directory>` stages the separate C shared
 library and header; C/C++ consumers use `pkg-config lib-seat-power`.
+To check the staged C ABI without connecting to a bus or executing effects:
+
+```sh
+make sdk PREFIX=/usr LIBDIR=/usr/lib DESTDIR=/absolute/disposable-stage
+tests/c-smoke.sh /absolute/disposable-stage
+```
+
+The check compiles C/C++ headers, exercises invalid-mode rejection, and verifies
+that only the power header's entrypoints are exported, not dependency SDK APIs.
 
 ## APIs and authority
 

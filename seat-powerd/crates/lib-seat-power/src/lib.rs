@@ -22,6 +22,15 @@ pub type Result<T> = std::result::Result<T, dbus::Error>;
 pub fn error(name: &str, text: &str) -> dbus::Error {
     dbus::Error::new_custom(format!("org.SGLogin.SeatPowerd.Error.{name}"), text)
 }
+// Once OpenAccess has begun, even an owner-loss error may come from its
+// post-response owner verification. Do not expose it as an absence-before-open
+// retry hint: the resource may already have been created.
+fn access_creation_error(cause: dbus::Error) -> dbus::Error {
+    error(
+        "NotReady",
+        &format!("normal access acquisition failed: {cause}"),
+    )
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -149,7 +158,9 @@ impl Client {
             } else {
                 seat_context::Client::system_with_timeout(timeout)?
             };
-            let access = context.open_access("seat-powerd", authority.as_fd(), &[])?;
+            let access = context
+                .open_access("seat-powerd", authority.as_fd(), &[])
+                .map_err(access_creation_error)?;
             let path = access_path(access);
             (Some(context), Some(access), path, ACCESS)
         } else if mode == Mode::Root {
@@ -390,4 +401,16 @@ fn bus_call<A: AppendAll, R: ReadAll>(
     m.set_auto_start(false);
     m.append_all(args);
     c.send_with_reply_and_block(m, t)?.read_all()
+}
+#[cfg(test)]
+mod creation_tests {
+    #[test]
+    fn owner_loss_during_open_is_not_absence_before_open() {
+        let error = super::access_creation_error(dbus::Error::new_custom(
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "owner lost after response",
+        ));
+        assert_eq!(error.name(), Some("org.SGLogin.SeatPowerd.Error.NotReady"));
+        assert!(error.to_string().contains("owner lost after response"));
+    }
 }

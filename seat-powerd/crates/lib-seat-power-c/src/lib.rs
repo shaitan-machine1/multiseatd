@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)] // Complete pointer contracts are in seat-power.h.
 use power_core::{Capability, Client, Event, Mode, Operation};
 use std::{
+    cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
     os::fd::IntoRawFd,
     ptr,
@@ -13,6 +14,29 @@ use std::{
 pub struct SeatPowerClient {
     client: Client,
     error: CString,
+    mode: Mode,
+}
+thread_local! {
+    static CONNECT_RETRYABLE: Cell<bool> = const { Cell::new(false) };
+}
+fn connect_error(mode: Mode, name: Option<&str>, message: String) -> String {
+    // Only broker-reported absence is known to precede normal access creation.
+    // In particular NoReply, timeout, malformed replies and control failures are
+    // ambiguous: callers must not open unbounded unnamed replacement accesses.
+    let retryable = mode != Mode::Normal
+        || matches!(
+            name,
+            Some(
+                "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown"
+            )
+        );
+    CONNECT_RETRYABLE.set(retryable);
+    message
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn seat_power_last_connect_retryable() -> i32 {
+    i32::from(CONNECT_RETRYABLE.get())
 }
 #[repr(C)]
 pub struct Snapshot {
@@ -80,6 +104,7 @@ pub unsafe extern "C" fn seat_power_client_new(
     out: *mut *mut SeatPowerClient,
     error: *mut *mut c_char,
 ) -> i32 {
+    CONNECT_RETRYABLE.set(false);
     if !error.is_null() {
         unsafe {
             *error = ptr::null_mut();
@@ -91,7 +116,7 @@ pub unsafe extern "C" fn seat_power_client_new(
     unsafe {
         *out = ptr::null_mut();
     }
-    let result = std::panic::catch_unwind(|| -> Result<Client, String> {
+    let result = std::panic::catch_unwind(|| -> Result<(Client, Mode), String> {
         let mode = match mode {
             0 => Mode::Normal,
             1 => Mode::Root,
@@ -101,24 +126,26 @@ pub unsafe extern "C" fn seat_power_client_new(
         if timeout_ms == 0 || timeout_ms > 300000 {
             return Err("invalid timeout".into());
         }
-        if address.is_null() {
+        let result = if address.is_null() {
             Client::for_system(mode, Duration::from_millis(timeout_ms.into()))
-                .map_err(|e| e.to_string())
         } else {
             Client::for_address(
                 unsafe { text(address) }?,
                 mode,
                 Duration::from_millis(timeout_ms.into()),
             )
-            .map_err(|e| e.to_string())
-        }
+        };
+        result
+            .map(|client| (client, mode))
+            .map_err(|e| connect_error(mode, e.name(), e.to_string()))
     });
     match result {
-        Ok(Ok(client)) => {
+        Ok(Ok((client, mode))) => {
             unsafe {
                 *out = Box::into_raw(Box::new(SeatPowerClient {
                     client,
                     error: string(""),
+                    mode,
                 }));
             }
             0
@@ -163,7 +190,17 @@ pub unsafe extern "C" fn seat_power_last_error(p: *const SeatPowerClient) -> *co
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn seat_power_reconnect(p: *mut SeatPowerClient) -> i32 {
-    unsafe { run(p, |c| c.reconnect().map_err(|e| e.to_string())) }
+    CONNECT_RETRYABLE.set(false);
+    if p.is_null() {
+        return -1;
+    }
+    let mode = unsafe { (*p).mode };
+    unsafe {
+        run(p, |c| {
+            c.reconnect()
+                .map_err(|e| connect_error(mode, e.name(), e.to_string()))
+        })
+    }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn seat_power_capability_get(
@@ -412,6 +449,41 @@ pub unsafe extern "C" fn seat_power_brightness_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_access_creation_is_not_retryable() {
+        connect_error(
+            Mode::Normal,
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            "lost reply".into(),
+        );
+        assert_eq!(seat_power_last_connect_retryable(), 0);
+        connect_error(
+            Mode::Normal,
+            Some("org.SGLogin.SeatContextd.Error.Failed"),
+            "control failed".into(),
+        );
+        assert_eq!(seat_power_last_connect_retryable(), 0);
+        connect_error(
+            Mode::Normal,
+            Some("org.SGLogin.SeatPowerd.Error.NotReady"),
+            "owner loss during access acquisition".into(),
+        );
+        assert_eq!(seat_power_last_connect_retryable(), 0);
+        connect_error(
+            Mode::Normal,
+            Some("org.freedesktop.DBus.Error.NameHasNoOwner"),
+            "absent".into(),
+        );
+        assert_eq!(seat_power_last_connect_retryable(), 1);
+        connect_error(
+            Mode::Observer,
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            "read only".into(),
+        );
+        assert_eq!(seat_power_last_connect_retryable(), 1);
+        connect_error(Mode::Root, None, "no access creation".into());
+        assert_eq!(seat_power_last_connect_retryable(), 1);
+    }
     #[test]
     fn null_and_bad_modes() {
         unsafe {
