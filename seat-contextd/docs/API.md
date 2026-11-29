@@ -37,7 +37,11 @@ Only deliberate trusted-child exec transfers a copy; unrelated children must
 receive neither the FD nor its environment variable. C libseat calls
 `seat_context_open_seatd()` to get a fresh independently owned seatd stream.
 SDK handles pin a root unique bus owner, reject replacement/fork use, disable
-autostart and have no background thread/executor.
+autostart and have no background thread/executor. Serialize use on the owning
+caller thread; after fork, exec/_exit rather than using or dropping an inherited
+bus client. Returned authority and seatd endpoints are CLOEXEC Unix streams with
+root peers. Environment FD numbers are duplicated through the kernel before any
+Rust borrow; the trusted service must keep its original open throughout the call.
 
 ## Routing and service payloads
 

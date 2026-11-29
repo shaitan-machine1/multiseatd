@@ -65,8 +65,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unknown fixture mode".into());
     }
     assert!(client.list_contexts()?.is_empty());
+    // This standalone probe is single-threaded. A forked child must reject the
+    // inherited bus object before touching libdbus, and exit without dropping it.
+    assert_eq!(std::fs::read_dir("/proc/self/task")?.count(), 1);
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if child == 0 {
+        let rejected = client.poll_fd().is_err()
+            && client.dispatch().is_err()
+            && client.verify_owner().is_err();
+        unsafe {
+            libc::_exit(if rejected { 0 } else { 1 });
+        }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert!(client.list_contexts()?.is_empty());
     let context = client.create_context("seat/empty:空", 0)?;
     let duplicate = context.as_fd().try_clone_to_owned()?;
+    assert_ne!(
+        unsafe { libc::fcntl(context.as_fd().as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
     let facts = client.get_context(context.id)?;
     assert_eq!(facts.seat, "seat/empty:空");
     assert_eq!(facts.vt, 0);
@@ -199,6 +222,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    println!("private native context/master/authority/reader contract passed");
+    assert!(client.poll_state()?.buffered);
+    client.dispatch()?;
+    assert!(!client.poll_state()?.buffered);
+    println!("private native context/master/authority/affinity/reader contract passed");
     Ok(())
 }

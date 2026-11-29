@@ -17,7 +17,7 @@ use dbus::{
 pub use id::{ContextId, InvalidId};
 use std::{
     io,
-    os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
     time::{Duration, Instant},
 };
 
@@ -169,6 +169,9 @@ impl Client {
         let (authority, id): (dbus::arg::OwnedFd, String) =
             self.call("CreateContext", (seat, vt))?;
         let authority = owned_fd(authority);
+        launch::inheritable(authority.as_fd(), false)
+            .and_then(|()| validate_root_stream(authority.as_fd()))
+            .map_err(|e| ErrorKind::NotReady.error(&e.to_string()))?;
         Ok(Context {
             id: parse_id(&id)?,
             authority,
@@ -395,8 +398,16 @@ pub fn authority_from_environment() -> io::Result<OwnedFd> {
             "no retained context authority",
         )
     })?;
-    let raw = parse_authority_number(&value)?;
-    let original = unsafe { BorrowedFd::borrow_raw(raw) };
+    duplicate_authority(parse_authority_number(&value)?)
+}
+fn duplicate_authority(original: i32) -> io::Result<OwnedFd> {
+    // The environment is untrusted input, not a valid BorrowedFd. Duplicate
+    // through the kernel first, so stale numbers fail without a Rust FD borrow.
+    let raw = unsafe { libc::fcntl(original, libc::F_DUPFD_CLOEXEC, 3) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let duplicate = unsafe { OwnedFd::from_raw_fd(raw) };
     let mut kind = 0i32;
     let mut len = size_of::<i32>() as libc::socklen_t;
     if unsafe {
@@ -437,11 +448,15 @@ pub fn authority_from_environment() -> io::Result<OwnedFd> {
             "authority is not a Unix socket",
         ));
     }
-    launch::inheritable(original, false)?;
-    original.try_clone_to_owned()
+    // The trusted service retains the original throughout this call. Never
+    // consume it, change its socket status flags, or unset its environment.
+    let flags = unsafe { libc::fcntl(original, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(original, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(duplicate)
 }
 fn validate_root_stream(fd: BorrowedFd<'_>) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let raw = fd.as_raw_fd();
     for (option, expected) in [
         (libc::SO_TYPE, libc::SOCK_STREAM),
@@ -464,7 +479,7 @@ fn validate_root_stream(fd: BorrowedFd<'_>) -> io::Result<()> {
         if value != expected {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "invalid seatd endpoint socket",
+                "invalid native endpoint socket",
             ));
         }
     }
@@ -485,7 +500,7 @@ fn validate_root_stream(fd: BorrowedFd<'_>) -> io::Result<()> {
     if peer.uid != 0 || peer.pid <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "seatd endpoint is not root-owned",
+            "native endpoint is not root-owned",
         ));
     }
     Ok(())
@@ -512,6 +527,39 @@ fn parse_authority_number(value: &str) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_authority_is_duplicated_and_both_descriptors_are_cloexec() {
+        let (original, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        launch::inheritable(original.as_fd(), true).unwrap();
+        let duplicate = duplicate_authority(original.as_raw_fd()).unwrap();
+        assert_ne!(original.as_raw_fd(), duplicate.as_raw_fd());
+        for raw in [original.as_raw_fd(), duplicate.as_raw_fd()] {
+            assert_ne!(
+                unsafe { libc::fcntl(raw, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0
+            );
+        }
+        drop(duplicate);
+        assert!(unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GETFD) } >= 0);
+    }
+    #[test]
+    fn invalid_authority_descriptors_are_errors_not_borrowed_fds() {
+        assert_eq!(
+            duplicate_authority(i32::MAX).unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        let file = tempfile::tempfile().unwrap();
+        assert!(duplicate_authority(file.as_raw_fd()).is_err());
+        let (datagram, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        assert!(duplicate_authority(datagram.as_raw_fd()).is_err());
+        assert!(validate_root_stream(file.as_fd()).is_err());
+        assert!(validate_root_stream(datagram.as_fd()).is_err());
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            validate_root_stream(stream.as_fd()).is_ok(),
+            unsafe { libc::geteuid() } == 0
+        );
+    }
     #[test]
     fn authority_number_is_strict_and_never_standard_io() {
         for input in ["", "0", "1", "2", "-1", "+3", " 3", "3x", "2147483648"] {
