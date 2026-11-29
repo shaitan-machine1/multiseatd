@@ -20,7 +20,7 @@ dev-acl.workspace = true
 dev-broker.workspace = true
 seat-udev.workspace = true
 server-execution.workspace = true
-seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d0c41606dce1d0987668a1fa30467b6b2fb820d6", features = ["server"] }
+seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d32fec9b5259f3eddf53c78fe4545226177c21ce", features = ["server"] }
 uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
