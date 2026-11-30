@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 [lib]
 name = "seat_power"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 [dependencies]
 power-core = { package = "lib-seat-power", path = "../lib-seat-power" }
 libc.workspace = true

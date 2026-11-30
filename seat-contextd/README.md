@@ -2,7 +2,7 @@
 
 All-seat context authority, authenticated master lifetime, active-context policy
 and Linux VT coordination for SGLogin. Devices and power effects belong to
-independent configured subdaemons. This repository does not implement a seatd
+independent configured subdaemons. The context service does not implement a seatd
 replacement, session containment or a user-service manager.
 
 The system-bus API is `org.SGLogin.SeatContextd` at `/org/SGLogin/SeatContextd`,
@@ -12,13 +12,18 @@ interface `org.SGLogin.SeatContextd.Manager`. See [API](docs/API.md) and the
 ## Build and test
 
 Dependencies: Rust 1.88+, a C compiler, pkg-config and libdbus development headers.
+See the [workspace README](../README.md) for combined validation. From this
+component directory:
 
 ```sh
-cargo fmt --all -- --check
-cargo test --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo build --workspace --release
+make check
+make
+cargo build --locked -p seat-contextd --bin seat-contextd -p lib-seat-context --example contract-probe
+tests/private-bus.sh
 ```
+
+The private-bus probe uses disposable namespaces; unavailable prerequisites
+are reported as skips, not hardware acceptance.
 
 `make sdk PREFIX=/usr DESTDIR=<staging-directory>` stages the C SDK without
 running or configuring a service. C consumers use `pkg-config lib-seat-context`.

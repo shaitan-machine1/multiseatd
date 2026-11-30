@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "seat-contextd/crates/lib-seat-context",
+    "seat-contextd/crates/linux-vt",
+    "seat-contextd/crates/seat-contextd",
+    "seat-contextd/crates/seat-control",
+    "seat-contextd/crates/seat-wrapper",
+    "seat-deviced/crates/dev-acl",
+    "seat-deviced/crates/dev-broker",
+    "seat-deviced/crates/seat-deviced",
+    "seat-deviced/crates/seat-udev",
+    "seat-deviced/crates/server-execution",
+    "seat-deviced/crates/server-test",
+    "seat-powerd/crates/lib-seat-power",
+    "seat-powerd/crates/lib-seat-power-c",
+    "seat-powerd/crates/seat-powerd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.88"
+
+[workspace.dependencies]
+async-channel = "2.5"
+async-executor = "1.14"
+async-io = "2.6"
+async-lock = "3.4"
+clap = { version = "4.6", features = ["derive"] }
+dbus = "0.9.12"
+futures-channel = "0.3.32"
+futures-lite = "2.6"
+futures-util = "0.3.34"
+libc = "0.2"
+nix = { version = "0.31", features = ["event", "fs", "ioctl", "poll", "process", "signal", "socket", "time", "uio", "user"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+udev = "0.9.3"
+uuid = { version = "1", features = ["v7"] }
+
+dev-acl = { path = "seat-deviced/crates/dev-acl" }
+dev-broker = { path = "seat-deviced/crates/dev-broker" }
+lib-seat-context = { path = "seat-contextd/crates/lib-seat-context" }
+lib-seat-power = { path = "seat-powerd/crates/lib-seat-power" }
+seat-control = { path = "seat-contextd/crates/seat-control" }
+seat-udev = { path = "seat-deviced/crates/seat-udev" }
+server-execution = { path = "seat-deviced/crates/server-execution" }
+
+[profile.release]
+# Cross-crate ThinLTO exposes the context C exports from the power shared library
+# when the context crate is a local workspace dependency.
+lto = false

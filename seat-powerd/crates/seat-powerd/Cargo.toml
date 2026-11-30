@@ -7,17 +7,17 @@ rust-version.workspace = true
 [dependencies]
 lib-seat-power.workspace = true
 lib-seat-context.workspace = true
-seat-control.workspace = true
+seat-control = { workspace = true, features = ["server"] }
 seat-udev.workspace = true
 dbus = { workspace = true, features = ["futures"] }
 libc.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
-async-io = "2.6"
-async-executor = "1.14"
-async-channel = "2.5"
-futures-lite = "2.6"
-clap = { version = "4.6", features = ["derive"] }
-udev = "0.9.3"
+async-io.workspace = true
+async-executor.workspace = true
+async-channel.workspace = true
+futures-lite.workspace = true
+clap.workspace = true
+udev.workspace = true
 [dev-dependencies]
 tempfile = "3"

@@ -1,20 +1,21 @@
 # seat-deviced
 
 One native all-seat device broker and explicit-UID ACL owner. It implements
-seat-contextd's pinned `seat-control` protocol and maintained C libseat's seatd
+seat-contextd's native `seat-control` protocol and maintained C libseat's seatd
 application stream. It does not select active contexts, operate VTs, provide
 login1 compatibility, or require that an empty seat have hardware.
 
 ## Build and validate
 
 Rust 1.88+, pkg-config, libudev and libacl development libraries are required.
-Disposable regular-file ACL tests also require `getfacl`.
+Disposable regular-file ACL tests also require `getfacl`. See the
+[workspace README](../README.md) to include the device libraries in validation.
+To build and test the daemon independently:
 
 ```sh
-cargo fmt --all -- --check
-cargo test --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo build --workspace --release
+cargo test --locked -p seat-deviced --all-targets --all-features
+cargo clippy --locked -p seat-deviced --all-targets --all-features -- -D warnings
+cargo build --locked -p seat-deviced --release --no-default-features
 ```
 
 Never run the native daemon on host devices for a source test. Unit fixtures own

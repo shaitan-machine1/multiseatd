@@ -8,10 +8,11 @@ for tool in unshare mount chroot dbus-daemon readlink; do
 done
 unshare -Ur true 2>/dev/null || { echo 'SKIP: user namespaces unavailable' >&2; exit 77; }
 # Explicit caller-supplied binary overrides support cross-repository harness use.
-daemon=${SEAT_CONTEXTD_TEST_BINARY:-$repo/target/debug/seat-contextd}
-probe=${SEAT_CONTEXTD_TEST_PROBE:-$repo/target/debug/examples/contract-probe}
+target_dir=${CARGO_TARGET_DIR:-$(dirname -- "$repo")/target}
+daemon=${SEAT_CONTEXTD_TEST_BINARY:-$target_dir/debug/seat-contextd}
+probe=${SEAT_CONTEXTD_TEST_PROBE:-$target_dir/debug/examples/contract-probe}
 [ -x "$daemon" ] && [ -x "$probe" ] || {
-    echo 'Build first: cargo build --workspace --bins --examples (or supply explicit fixture binaries)' >&2
+    echo 'Build first: cargo build --locked -p seat-contextd --bin seat-contextd -p lib-seat-context --example contract-probe (or supply explicit fixture binaries)' >&2
     exit 77
 }
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/seat-contextd-private.XXXXXXXX")

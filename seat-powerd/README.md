@@ -7,13 +7,14 @@ login1 compatibility or desktop termination API is provided.
 ## Build and validate
 
 Rust 1.88+, pkg-config, libdbus and libudev development libraries are required.
-Cross-repository libraries use exact published revisions in Cargo.toml.
+The internal context and udev libraries come from this Cargo workspace. See the
+[workspace README](../README.md) for combined validation. From this component
+directory:
 
 ```sh
-cargo fmt --all -- --check
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace --examples
+make check
+make
+cargo build --locked -p seat-powerd --example private-bus
 tests/private-bus.sh
 ```
 

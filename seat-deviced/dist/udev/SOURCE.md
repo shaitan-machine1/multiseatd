@@ -8,8 +8,9 @@
   `00126146f8e1ba1417ed4ec31541a079cff57f47`, matching the embedded
   `crates/seat-udev` source.
 
-The `multiseat` package installs all three. The copy remains GPL-3.0-only;
-license texts are in `crates/seat-udev/LICENSE` and the repository `LICENSE`.
+The original `multiseat` package installed all three. The copy remains
+GPL-3.0-only; see the [seat-udev license](../../crates/seat-udev/LICENSE)
+and the [repository license](../../../LICENSE).
 
 `73-seat-late.rules` intentionally omits the systemd `uaccess` builtin because
 integrated `multiseatd` is the sole direct-access ACL owner.

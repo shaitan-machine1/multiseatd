@@ -18,9 +18,9 @@ futures-util.workspace = true
 libc.workspace = true
 dev-acl.workspace = true
 dev-broker.workspace = true
-seat-udev.workspace = true
+seat-udev = { workspace = true, features = ["assign"] }
 server-execution.workspace = true
-seat-control = { git = "https://github.com/shaitan-machine1/seat-contextd", rev = "d32fec9b5259f3eddf53c78fe4545226177c21ce", features = ["server"] }
+seat-control = { workspace = true, features = ["server"] }
 uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
