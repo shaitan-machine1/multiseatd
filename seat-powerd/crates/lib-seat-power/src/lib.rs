@@ -51,6 +51,21 @@ impl Operation {
             Self::Reboot => "Reboot",
         }
     }
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Suspend => "suspend",
+            Self::PowerOff => "poweroff",
+            Self::Reboot => "reboot",
+        }
+    }
+    fn from_action(action: &str) -> Result<Self> {
+        match action {
+            "suspend" => Ok(Self::Suspend),
+            "poweroff" => Ok(Self::PowerOff),
+            "reboot" => Ok(Self::Reboot),
+            _ => Err(error("NotReady", "unknown observed action")),
+        }
+    }
     pub fn category(self) -> u8 {
         if self == Self::Suspend { 1 } else { 2 }
     }
@@ -72,8 +87,9 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    PrepareForSleep(bool),
-    PrepareForShutdown(bool),
+    ActionStarting(Operation),
+    ActionStopped(Operation),
+    ButtonPressed(Button),
     Changed,
     BacklightsChanged,
 }
@@ -87,7 +103,21 @@ pub struct Backlight {
     pub maximum: u32,
 }
 pub type BacklightRecord = (String, String, String, String, u32, u32);
-pub type InhibitorRecord = (String, String, String, String, u32, u32);
+pub type InhibitorRecord = (String, String, String, String);
+pub const SKIP_INHIBITORS: u64 = 16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Power,
+    Sleep,
+}
+impl Button {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Power => "power",
+            Self::Sleep => "sleep",
+        }
+    }
+}
 pub fn access_path(id: seat_context::ContextId) -> String {
     format!("{OBJECT_PATH}/access/a{}", id.to_string().replace('-', ""))
 }
@@ -228,20 +258,20 @@ impl Client {
             _ => Err(error("NotReady", "invalid capability reply")),
         }
     }
-    pub fn request(&self, operation: Operation, override_blocks: bool) -> Result<()> {
+    pub fn request(&self, operation: Operation) -> Result<()> {
         if self.mode == Mode::Observer {
             return Err(error("NotAuthorized", "observer cannot request effects"));
         }
-        if self.mode == Mode::Root {
-            self.call(operation.method(), (override_blocks,))
-        } else if override_blocks {
-            Err(error(
-                "NotAuthorized",
-                "only root route may override blocks",
-            ))
-        } else {
-            self.call(operation.method(), ())
+        self.call(operation.method(), ())
+    }
+    pub fn power_off_with_flags(&self, flags: u64) -> Result<()> {
+        if self.mode != Mode::Root {
+            return Err(error("NotAuthorized", "System route required"));
         }
+        if flags & !SKIP_INHIBITORS != 0 {
+            return Err(error("InvalidArgument", "unsupported poweroff flags"));
+        }
+        self.call("PowerOffWithFlags", (flags,))
     }
     pub fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> Result<OwnedFd> {
         if self.mode == Mode::Observer {
@@ -347,11 +377,18 @@ impl Client {
                 && m.path().as_deref() == Some(OBJECT_PATH)
             {
                 match (m.interface().as_deref(), m.member().as_deref()) {
-                    (Some(OBSERVER), Some("PrepareForSleep")) => {
-                        events.push(Event::PrepareForSleep(m.read1()?))
+                    (Some(OBSERVER), Some("ActionStarting")) => {
+                        events.push(Event::ActionStarting(Operation::from_action(m.read1()?)?))
                     }
-                    (Some(OBSERVER), Some("PrepareForShutdown")) => {
-                        events.push(Event::PrepareForShutdown(m.read1()?))
+                    (Some(OBSERVER), Some("ActionStopped")) => {
+                        events.push(Event::ActionStopped(Operation::from_action(m.read1()?)?))
+                    }
+                    (Some(OBSERVER), Some("ButtonPressed")) => {
+                        events.push(Event::ButtonPressed(match m.read1::<&str>()? {
+                            "power" => Button::Power,
+                            "sleep" => Button::Sleep,
+                            _ => return Err(error("NotReady", "unknown observed button")),
+                        }))
                     }
                     (Some(OBSERVER), Some("BacklightsChanged")) => {
                         events.push(Event::BacklightsChanged)

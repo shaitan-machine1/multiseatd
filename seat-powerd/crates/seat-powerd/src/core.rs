@@ -88,8 +88,6 @@ struct Inhibitor {
     delay: bool,
     who: String,
     why: String,
-    uid: u32,
-    pid: u32,
 }
 struct Transition {
     operation: Operation,
@@ -277,15 +275,7 @@ impl Core {
         if !self.effects.supported(operation)? {
             return Ok("na");
         }
-        if self
-            .inhibitors
-            .values()
-            .any(|i| !i.delay && i.what & operation.category() != 0)
-        {
-            Ok("no")
-        } else {
-            Ok("yes")
-        }
+        Ok("yes")
     }
     pub fn request(
         &mut self,
@@ -294,6 +284,12 @@ impl Core {
         now: Instant,
     ) -> Result<()> {
         self.reap()?;
+        if override_blocks && operation != Operation::PowerOff {
+            return Err(err(
+                "InvalidArgument",
+                "only poweroff can override block inhibitors",
+            ));
+        }
         if self.transition.is_some() {
             return Err(err("Busy", "a machine operation is already admitted"));
         }
@@ -321,11 +317,7 @@ impl Core {
             started: false,
             handoff: false,
         });
-        self.events.push(if operation == Operation::Suspend {
-            Event::PrepareForSleep(true)
-        } else {
-            Event::PrepareForShutdown(true)
-        });
+        self.events.push(Event::ActionStarting(operation));
         self.changed = true;
         Ok(())
     }
@@ -386,8 +378,6 @@ impl Core {
                 delay,
                 who: who.into(),
                 why: why.into(),
-                uid,
-                pid: identity.requester.pid,
             },
         );
         self.changed = true;
@@ -402,8 +392,6 @@ impl Core {
                     i.who.clone(),
                     i.why.clone(),
                     if i.delay { "delay" } else { "block" }.into(),
-                    i.uid,
-                    i.pid,
                 )
             })
             .collect()
@@ -464,11 +452,7 @@ impl Core {
                         if let Err(e) = other {
                             eprintln!("seat-powerd: admitted {} failed: {e}", t.operation.method());
                         }
-                        self.events.push(if t.operation == Operation::Suspend {
-                            Event::PrepareForSleep(false)
-                        } else {
-                            Event::PrepareForShutdown(false)
-                        });
+                        self.events.push(Event::ActionStopped(t.operation));
                         self.transition = None;
                         self.changed = true;
                     }
@@ -641,22 +625,24 @@ mod tests {
     }
     #[test]
     fn block_root_override_delay_and_survival() {
-        let (mut c, f, context, access, i) = setup(false);
+        let (mut c, f, context, access, i) = setup(true);
         let block = c
-            .inhibit(Some(access), &i, 1000, "sleep", "test", "why", "block")
+            .inhibit(Some(access), &i, 1000, "shutdown", "test", "why", "block")
             .unwrap();
-        assert_eq!(c.capability(Operation::Suspend).unwrap(), "no");
+        assert_eq!(c.capability(Operation::PowerOff).unwrap(), "yes");
         assert!(
-            c.request(Operation::Suspend, false, Instant::now())
+            c.request(Operation::PowerOff, false, Instant::now())
                 .is_err()
         );
+        assert!(c.request(Operation::Reboot, true, Instant::now()).is_err());
         assert!(c.events.is_empty());
         let delay = c
-            .inhibit(Some(access), &i, 1000, "sleep", "test", "why", "delay")
+            .inhibit(Some(access), &i, 1000, "shutdown", "test", "why", "delay")
             .unwrap();
-        c.request(Operation::Suspend, true, Instant::now()).unwrap();
+        c.request(Operation::PowerOff, true, Instant::now())
+            .unwrap();
         assert!(
-            c.inhibit(Some(access), &i, 1000, "sleep", "test", "late", "delay")
+            c.inhibit(Some(access), &i, 1000, "shutdown", "test", "late", "delay")
                 .is_err()
         );
         assert!(
@@ -672,7 +658,10 @@ mod tests {
         assert_eq!(f.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             c.events,
-            vec![Event::PrepareForSleep(true), Event::PrepareForSleep(false)]
+            vec![
+                Event::ActionStarting(Operation::PowerOff),
+                Event::ActionStopped(Operation::PowerOff)
+            ]
         );
     }
     #[test]

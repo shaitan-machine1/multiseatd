@@ -8,7 +8,6 @@ rust-version.workspace = true
 lib-seat-power.workspace = true
 lib-seat-context.workspace = true
 seat-control = { workspace = true, features = ["server"] }
-seat-udev.workspace = true
 dbus = { workspace = true, features = ["futures"] }
 libc.workspace = true
 uuid.workspace = true

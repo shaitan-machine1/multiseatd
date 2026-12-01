@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Root-owned physical policy, independent of desktop contexts. No idle or
-//! handle-* inhibitors. Real evdev observations only; never a public bus method.
-use seat_power::Operation;
+//! Root-owned evdev observations only. No hardware event requests an effect.
+use seat_power::Button;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -13,91 +12,11 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Action {
-    #[default]
-    Ignore,
-    Suspend,
-    PowerOff,
-    Reboot,
-}
-impl Action {
-    pub fn parse(s: &str) -> io::Result<Self> {
-        match s {
-            "ignore" => Ok(Self::Ignore),
-            "suspend" => Ok(Self::Suspend),
-            "poweroff" => Ok(Self::PowerOff),
-            "reboot" => Ok(Self::Reboot),
-            _ => Err(io::Error::other("invalid physical policy action")),
-        }
-    }
-    pub fn operation(self) -> Option<Operation> {
-        match self {
-            Self::Ignore => None,
-            Self::Suspend => Some(Operation::Suspend),
-            Self::PowerOff => Some(Operation::PowerOff),
-            Self::Reboot => Some(Operation::Reboot),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Policy {
-    pub power: Action,
-    pub sleep: Action,
-    pub lid: Action,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Input {
-    Power,
-    Sleep,
-    Lid(bool),
-    Lost,
-}
-pub struct Gate {
-    policy: Policy,
-    holdoff: Instant,
-    last: BTreeMap<u8, Instant>,
-    pub lid: Option<bool>,
-}
-impl Gate {
-    pub fn new(policy: Policy, now: Instant) -> Self {
-        Self {
-            policy,
-            holdoff: now + Duration::from_secs(2),
-            last: BTreeMap::new(),
-            lid: None,
-        }
-    }
-    pub fn resumed(&mut self, now: Instant) {
-        self.holdoff = now + Duration::from_secs(3);
-    }
-    pub fn observe(&mut self, event: Input, now: Instant) -> Option<Operation> {
-        let (key, action) = match event {
-            Input::Power => (1, self.policy.power),
-            Input::Sleep => (2, self.policy.sleep),
-            Input::Lid(closed) => {
-                let changed = self.lid != Some(closed);
-                self.lid = Some(closed);
-                if !closed || !changed {
-                    return None;
-                }
-                (3, self.policy.lid)
-            }
-            Input::Lost => {
-                self.lid = None;
-                return None;
-            }
-        };
-        if now < self.holdoff
-            || self
-                .last
-                .get(&key)
-                .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(2))
-        {
-            return None;
-        }
-        self.last.insert(key, now);
-        action.operation()
+fn button(kind: u16, code: u16, value: i32) -> Option<Button> {
+    match (kind, code, value) {
+        (1, 116, 1) => Some(Button::Power),
+        (1, 142, 1) => Some(Button::Sleep),
+        _ => None,
     }
 }
 struct Device {
@@ -111,7 +30,6 @@ struct Device {
 pub struct Hardware {
     monitor: udev::MonitorSocket,
     devices: BTreeMap<PathBuf, Device>,
-    pub gate: Gate,
     next_scan: Instant,
 }
 fn ioctl_read(fd: i32, n: u8, bytes: &mut [u8]) -> io::Result<()> {
@@ -126,7 +44,7 @@ fn bit(bytes: &[u8], n: usize) -> bool {
     bytes.get(n / 8).is_some_and(|v| v & (1 << (n % 8)) != 0)
 }
 impl Hardware {
-    pub fn new(policy: Policy) -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         let monitor = udev::MonitorBuilder::new()?
             .match_subsystem("input")?
             .listen()?;
@@ -134,7 +52,6 @@ impl Hardware {
         let mut this = Self {
             monitor,
             devices: BTreeMap::new(),
-            gate: Gate::new(policy, now),
             next_scan: now,
         };
         this.scan()?;
@@ -212,11 +129,10 @@ impl Hardware {
             );
         }
         self.devices.retain(|p, _| live.contains(p));
-        self.gate.lid = self.lid();
         self.next_scan = Instant::now() + Duration::from_secs(2);
         Ok(())
     }
-    fn lid(&self) -> Option<bool> {
+    pub fn lid(&self) -> Option<bool> {
         let lids: Vec<_> = self.devices.values().filter(|d| d.has_lid).collect();
         if lids.is_empty() || lids.iter().any(|d| d.lid.is_none()) {
             None
@@ -237,7 +153,7 @@ impl Hardware {
         }
         Ok(())
     }
-    pub fn tick(&mut self, now: Instant) -> io::Result<Vec<Operation>> {
+    pub fn tick(&mut self, now: Instant) -> io::Result<Vec<Button>> {
         self.drain_hotplug()?;
         if now >= self.next_scan {
             self.scan()?;
@@ -264,7 +180,6 @@ impl Hardware {
                 if event.type_ == 0 && event.code == 3 {
                     d.dropped = true;
                     d.lid = None;
-                    input.push(Input::Lost);
                     continue;
                 }
                 if d.dropped {
@@ -278,61 +193,26 @@ impl Hardware {
                     }
                     continue;
                 }
-                if event.type_ == 1 && event.value == 1 {
-                    match event.code {
-                        116 => input.push(Input::Power),
-                        142 => input.push(Input::Sleep),
-                        _ => {}
-                    }
+                if let Some(press) = button(event.type_, event.code, event.value) {
+                    input.push(press);
                 }
                 if event.type_ == 5 && event.code == 0 && [0, 1].contains(&event.value) {
                     d.lid = Some(event.value == 1);
                 }
             }
         }
-        let lid = self.lid();
-        if lid != self.gate.lid {
-            input.push(match lid {
-                Some(v) => Input::Lid(v),
-                None => Input::Lost,
-            });
-        }
-        Ok(input
-            .into_iter()
-            .filter_map(|e| self.gate.observe(e, now))
-            .collect())
+        Ok(input)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn configured_policy_repeat_resume_unknown() {
-        let now = Instant::now();
-        let mut g = Gate::new(
-            Policy {
-                power: Action::PowerOff,
-                sleep: Action::Suspend,
-                lid: Action::Suspend,
-            },
-            now,
-        );
-        assert_eq!(g.observe(Input::Power, now), None);
-        let later = now + Duration::from_secs(3);
-        assert_eq!(g.observe(Input::Power, later), Some(Operation::PowerOff));
-        assert_eq!(g.observe(Input::Power, later), None);
-        assert_eq!(g.observe(Input::Lid(true), later), Some(Operation::Suspend));
-        assert_eq!(
-            g.observe(Input::Lid(true), later + Duration::from_secs(3)),
-            None
-        );
-        g.observe(Input::Lost, later);
-        assert_eq!(g.lid, None);
-        g.resumed(later);
-        assert_eq!(g.observe(Input::Sleep, later), None);
-        assert_eq!(
-            g.observe(Input::Sleep, later + Duration::from_secs(4)),
-            Some(Operation::Suspend)
-        );
+    fn only_key_presses_become_button_observations() {
+        assert_eq!(button(1, 116, 1), Some(Button::Power));
+        assert_eq!(button(1, 142, 1), Some(Button::Sleep));
+        assert_eq!(button(1, 116, 0), None);
+        assert_eq!(button(1, 116, 2), None);
+        assert_eq!(button(5, 0, 1), None);
     }
 }

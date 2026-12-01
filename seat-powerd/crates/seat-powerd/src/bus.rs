@@ -12,8 +12,8 @@ use dbus::{
     nonblock::{NonblockReply, Process, Proxy, SyncConnection},
 };
 use seat_power::{
-    ACCESS, BUS_NAME, Event, OBJECT_PATH, OBSERVER, Operation, SYSTEM, SYSTEM_NAME, SYSTEM_PATH,
-    Snapshot,
+    ACCESS, BUS_NAME, Event, OBJECT_PATH, OBSERVER, Operation, SKIP_INHIBITORS, SYSTEM,
+    SYSTEM_NAME, SYSTEM_PATH, Snapshot,
 };
 use std::{
     cell::RefCell,
@@ -131,15 +131,15 @@ impl Bus {
     }
     pub fn publish(&self, state: &mut State) -> io::Result<()> {
         for event in state.core.events.drain(..) {
-            let (member, active) = match event {
-                Event::PrepareForSleep(v) => ("PrepareForSleep", Some(v)),
-                Event::PrepareForShutdown(v) => ("PrepareForShutdown", Some(v)),
+            let (member, value) = match event {
+                Event::ActionStarting(op) => ("ActionStarting", op.action()),
+                Event::ActionStopped(op) => ("ActionStopped", op.action()),
+                Event::ButtonPressed(button) => ("ButtonPressed", button.name()),
                 _ => continue,
             };
-            let mut m = Message::new_signal(OBJECT_PATH, OBSERVER, member).unwrap();
-            if let Some(v) = active {
-                m = m.append1(v);
-            }
+            let m = Message::new_signal(OBJECT_PATH, OBSERVER, member)
+                .unwrap()
+                .append1(value);
             self.connection
                 .send(m)
                 .map_err(|_| io::Error::other("signal send failed"))?;
@@ -286,19 +286,19 @@ async fn dispatch(
     }
     // Never trust destination aliases. Every System/Access operation authenticates
     // actual sender credentials, even calls addressed to the unique daemon name.
-    let (identity, uid, access, seat) = if iface == SYSTEM && path == SYSTEM_PATH {
+    let (identity, uid, access) = if iface == SYSTEM && path == SYSTEM_PATH {
         let (i, uid) = credentials(m, c).await?;
         if uid != 0 {
             return Err(err("NotAuthorized", "system route requires verified UID0"));
         }
-        (Some(i), uid, None, None)
+        (Some(i), uid, None)
     } else if iface == ACCESS {
         let id = Core::path_id(&path)?;
         let (i, uid) = credentials(m, c).await?;
-        let seat = state.borrow().core.authorize(id, &i)?;
-        (Some(i), uid, Some(id), Some(seat))
+        state.borrow().core.authorize(id, &i)?;
+        (Some(i), uid, Some(id))
     } else if iface == OBSERVER && path == OBJECT_PATH {
-        (None, 0, None, None)
+        (None, 0, None)
     } else {
         return Err(err("NotAuthorized", "interface/path route mismatch"));
     };
@@ -307,7 +307,7 @@ async fn dispatch(
     }
     let operation = match member.as_str() {
         "CanSuspend" | "Suspend" => Some(Operation::Suspend),
-        "CanPowerOff" | "PowerOff" => Some(Operation::PowerOff),
+        "CanPowerOff" | "PowerOff" | "PowerOffWithFlags" => Some(Operation::PowerOff),
         "CanReboot" | "Reboot" => Some(Operation::Reboot),
         _ => None,
     };
@@ -321,9 +321,15 @@ async fn dispatch(
         if identity.is_none() {
             return Err(err("NotAuthorized", "observer cannot perform effects"));
         }
-        let override_blocks = if iface == SYSTEM {
-            let (v,): (bool,) = args(m)?;
-            v
+        let override_blocks = if member == "PowerOffWithFlags" {
+            if iface != SYSTEM {
+                return Err(err("NotAuthorized", "System route required"));
+            }
+            let (flags,): (u64,) = args(m)?;
+            if flags & !SKIP_INHIBITORS != 0 {
+                return Err(err("InvalidArgument", "unsupported poweroff flags"));
+            }
+            flags != 0
         } else {
             args::<()>(m)?;
             false
@@ -360,19 +366,16 @@ async fn dispatch(
         "ListBacklights" => {
             args::<()>(m)?;
             Ok(m.method_return()
-                .append1(state.borrow_mut().backlights.list(seat.as_deref())?))
+                .append1(state.borrow_mut().backlights.list()?))
         }
         "GetBrightness" => {
             let (id,): (String,) = args(m)?;
-            let (v, max) = state.borrow_mut().backlights.get(seat.as_deref(), &id)?;
+            let (v, max) = state.borrow_mut().backlights.get(&id)?;
             Ok(m.method_return().append2(v, max))
         }
         "SetBrightness" => {
             let (id, value): (String, u32) = args(m)?;
-            let actual = state
-                .borrow_mut()
-                .backlights
-                .set(seat.as_deref(), &id, value)?;
+            let actual = state.borrow_mut().backlights.set(&id, value)?;
             Ok(m.method_return().append1(actual))
         }
         _ => Err(err("InvalidArgument", "unknown method")),

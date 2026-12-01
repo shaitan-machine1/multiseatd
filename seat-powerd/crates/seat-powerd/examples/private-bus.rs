@@ -165,10 +165,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut observer = Client::for_address(&address, Mode::Observer, Duration::from_secs(2))?;
     assert_eq!(observer.capability(Operation::Suspend)?, Capability::Yes);
     assert!(!observer.snapshot()?.preparing_for_sleep);
-    assert!(observer.request(Operation::Suspend, false).is_err());
+    assert!(observer.request(Operation::Suspend).is_err());
     let block = root.inhibit("sleep", "fixture", "hold", "block")?;
-    assert_eq!(root.capability(Operation::Suspend)?, Capability::No);
-    assert!(root.request(Operation::Suspend, false).is_err());
+    assert_eq!(root.capability(Operation::Suspend)?, Capability::Yes);
+    assert!(root.request(Operation::Suspend).is_err());
     assert_eq!(observer.snapshot()?.block_inhibited, "sleep");
     let duplicate = block.try_clone()?;
     drop(block);
@@ -199,13 +199,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut events = Vec::new();
     loop {
         events.extend(observer.dispatch()?);
-        if events.contains(&Event::PrepareForSleep(false)) {
+        if events.contains(&Event::ActionStopped(Operation::Suspend)) {
             break;
         }
         assert!(Instant::now() < deadline, "preparation failed to rearm");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(events.contains(&Event::PrepareForSleep(true)));
+    assert!(events.contains(&Event::ActionStarting(Operation::Suspend)));
     assert_eq!(
         std::fs::read_to_string(fixture.path().join("effects"))?,
         "Suspend\n"
@@ -216,7 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(rearm);
     assert!(!observer.snapshot()?.preparing_for_sleep);
     // A fixed fake init handoff remains preparing; it emits no false completion.
-    root.request(Operation::Reboot, false)?;
+    root.request(Operation::Reboot)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while !std::fs::read_to_string(fixture.path().join("effects"))?.contains("Reboot") {
         assert!(Instant::now() < deadline);
@@ -273,7 +273,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     started.recv_timeout(Duration::from_secs(2))?;
-    assert!(root.request(Operation::Reboot, false).is_err());
+    assert!(root.request(Operation::Reboot).is_err());
     assert!(observer.capability(Operation::Suspend).is_err());
     assert!(observer.dispatch().is_err());
     assert_eq!(calls.load(Ordering::Acquire), 0);

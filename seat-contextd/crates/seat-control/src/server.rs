@@ -185,6 +185,19 @@ impl Client {
             association: Mutex::new(None),
         })
     }
+    /// Check that the manifest endpoint is listening. This does not introduce a
+    /// context or guarantee that the provider has started processing requests.
+    pub async fn probe_listener(&self) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no parent"))?;
+        root_directory(parent)?;
+        let stream = Async::<UnixStream>::connect(&self.path).await?;
+        crate::transport::root_peer(stream.get_ref().as_fd())?;
+        Ok(())
+    }
+
     /// Nonblocking observation for the daemon's own control-loss source. Never
     /// reads another in-flight request's reply or waits behind its transport lock.
     pub fn observe_disconnect(&self) -> io::Result<bool> {

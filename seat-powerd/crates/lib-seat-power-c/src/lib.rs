@@ -2,7 +2,7 @@
 //! Thin C ABI. Pointer validity is the caller's responsibility; no Rust unwind
 //! crosses C. Lists/strings must be freed by their matching library functions.
 #![allow(clippy::missing_safety_doc)] // Complete pointer contracts are in seat-power.h.
-use power_core::{Capability, Client, Event, Mode, Operation};
+use power_core::{Button, Capability, Client, Event, Mode, Operation};
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
@@ -223,18 +223,17 @@ pub unsafe extern "C" fn seat_power_capability_get(
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn seat_power_request(
+pub unsafe extern "C" fn seat_power_request(p: *mut SeatPowerClient, op: i32) -> i32 {
+    unsafe { run(p, |c| c.request(operation(op)?).map_err(|e| e.to_string())) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn seat_power_power_off_with_flags(
     p: *mut SeatPowerClient,
-    op: i32,
-    override_blocks: i32,
+    flags: u64,
 ) -> i32 {
     unsafe {
         run(p, |c| {
-            if ![0, 1].contains(&override_blocks) {
-                return Err("invalid override flag".into());
-            }
-            c.request(operation(op)?, override_blocks == 1)
-                .map_err(|e| e.to_string())
+            c.power_off_with_flags(flags).map_err(|e| e.to_string())
         })
     }
 }
@@ -340,14 +339,20 @@ pub unsafe extern "C" fn seat_power_dispatch(
     // rearm inhibition from the false event without aliasing a mutable handle.
     if let Some(cb) = callback {
         for e in events {
-            let (event, active) = match e {
-                Event::PrepareForSleep(v) => (1, v.into()),
-                Event::PrepareForShutdown(v) => (2, v.into()),
+            let op = |op| match op {
+                Operation::Suspend => 0,
+                Operation::PowerOff => 1,
+                Operation::Reboot => 2,
+            };
+            let (event, value) = match e {
+                Event::ActionStarting(action) => (1, op(action)),
+                Event::ActionStopped(action) => (2, op(action)),
                 Event::Changed => (3, 0),
                 Event::BacklightsChanged => (4, 0),
+                Event::ButtonPressed(button) => (5, if button == Button::Power { 1 } else { 2 }),
             };
             unsafe {
-                cb(userdata, event, active);
+                cb(userdata, event, value);
             }
         }
     }

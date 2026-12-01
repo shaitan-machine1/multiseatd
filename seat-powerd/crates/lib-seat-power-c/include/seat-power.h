@@ -17,7 +17,9 @@ typedef struct seat_power_client seat_power_client;
 enum seat_power_mode { SEAT_POWER_NORMAL=0, SEAT_POWER_ROOT=1, SEAT_POWER_OBSERVER=2 };
 enum seat_power_operation { SEAT_POWER_SUSPEND=0, SEAT_POWER_POWEROFF=1, SEAT_POWER_REBOOT=2 };
 enum seat_power_capability { SEAT_POWER_NA=0, SEAT_POWER_NO=1, SEAT_POWER_YES=2 };
-enum seat_power_event { SEAT_POWER_SLEEP=1, SEAT_POWER_SHUTDOWN=2, SEAT_POWER_CHANGED=3, SEAT_POWER_BACKLIGHTS=4 };
+enum seat_power_event { SEAT_POWER_ACTION_STARTING=1, SEAT_POWER_ACTION_STOPPED=2, SEAT_POWER_CHANGED=3, SEAT_POWER_BACKLIGHTS=4, SEAT_POWER_BUTTON_PRESSED=5 };
+enum seat_power_button { SEAT_POWER_BUTTON_POWER=1, SEAT_POWER_BUTTON_SLEEP=2 };
+#define SEAT_POWER_SKIP_INHIBITORS UINT64_C(16)
 typedef struct seat_power_snapshot {
     int preparing_for_sleep;
     int preparing_for_shutdown;
@@ -36,7 +38,8 @@ typedef struct seat_power_backlight {
     uint32_t current;
     uint32_t maximum;
 } seat_power_backlight;
-typedef void (*seat_power_event_callback)(void *userdata, int event, int active);
+/* value is a seat_power_operation, seat_power_button, or 0 for invalidations. */
+typedef void (*seat_power_event_callback)(void *userdata, int event, int value);
 /* On construction failure *out is NULL, and optional *error is malloc-owned;
  * release it with seat_power_string_free. address NULL selects system bus.
  * timeout_ms must be in 1..300000. Normal mode acquires its OWN process access. */
@@ -53,9 +56,10 @@ const char *seat_power_last_error(const seat_power_client *client);
 /* Reconnect/reacquire explicitly; never blindly retry an effect or access open. */
 int seat_power_reconnect(seat_power_client *client);
 int seat_power_capability_get(seat_power_client *client, int operation, int *capability);
-/* override_blocks is ROOT ONLY, must be 0 or 1. Success means admitted, NOT
- * machine sleep/poweroff completion. Admitted effects survive client loss. */
-int seat_power_request(seat_power_client *client, int operation, int override_blocks);
+/* Success means admitted, not sleep/poweroff completion. */
+int seat_power_request(seat_power_client *client, int operation);
+/* ROOT ONLY: flags is 0 or SEAT_POWER_SKIP_INHIBITORS (blocks, not delays). */
+int seat_power_power_off_with_flags(seat_power_client *client, uint64_t flags);
 int seat_power_inhibit(seat_power_client *client, const char *what, const char *who,
                        const char *why, const char *mode, int *fd);
 int seat_power_snapshot_get(seat_power_client *client, seat_power_snapshot *snapshot);

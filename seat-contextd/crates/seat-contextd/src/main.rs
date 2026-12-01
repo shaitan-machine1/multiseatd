@@ -11,12 +11,15 @@ use seat_contextd::{
 };
 use std::{
     collections::{BTreeSet, HashSet},
-    io,
+    io::{self, Write},
+    os::fd::RawFd,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+mod readiness;
 
 #[derive(Parser)]
 #[command(version, about = "All-seat context authority and VT policy daemon")]
@@ -31,6 +34,9 @@ struct Args {
     /// Claim only explicitly selected, disjoint native VTs; never claim recovery gettys.
     #[arg(long, value_delimiter = ',')]
     vts: Vec<u32>,
+    /// Notify this inherited supervisor pipe after startup and manifest socket checks.
+    #[arg(long)]
+    ready_fd: Option<RawFd>,
 }
 fn main() {
     if let Err(error) = run(Args::parse()) {
@@ -45,6 +51,7 @@ fn run(args: Args) -> io::Result<()> {
             "seat-contextd requires root",
         ));
     }
+    let mut ready = args.ready_fd.map(readiness::take_pipe).transpose()?;
     let _instance = InstanceLock::acquire(&args.lock_file)?;
     // Block before async/native worker creation. No allocating privileged fork callback.
     let _vt_signals = linux_vt::SignalMask::block()?;
@@ -54,6 +61,23 @@ fn run(args: Args) -> io::Result<()> {
     mask.thread_block()?;
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
     let signals = async_io::Async::new(signals)?;
+    if ready.is_some() {
+        let listening = async {
+            readiness::wait_for_listeners(
+                &args.manifest_directory,
+                Instant::now() + Duration::from_secs(15),
+            )
+            .await?;
+            Ok::<_, io::Error>(true)
+        };
+        let stopping = async {
+            wait_for_stop(&signals).await?;
+            Ok(false)
+        };
+        if !futures_lite::future::block_on(futures_lite::future::or(listening, stopping))? {
+            return Ok(());
+        }
+    }
     let vts: BTreeSet<_> = args.vts.iter().copied().collect();
     if vts.len() != args.vts.len() {
         return Err(io::Error::new(
@@ -94,6 +118,10 @@ fn run(args: Args) -> io::Result<()> {
             .map(linux_vt::Owner::take_notices)
             .transpose()?;
         let native = native_events(manager.clone(), vt.clone(), notices);
+        // Do not skip VT/resource cleanup if the supervisor went away.
+        let notified = ready
+            .take()
+            .map_or(Ok(()), |mut pipe| pipe.write_all(b"\n"));
         let cleanup = Arc::new(Mutex::new(HashSet::new()));
         let scan = async {
             let mut revision = manager.revision();
@@ -124,21 +152,16 @@ fn run(args: Args) -> io::Result<()> {
                 async_io::Timer::after(Duration::from_millis(20)).await;
             }
         };
-        let stop = async {
-            signals
-                .read_with(|signal| {
-                    signal
-                        .read_signal()?
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
-                })
-                .await?;
-            Ok(())
+        let result = match notified {
+            Err(error) => Err(error),
+            Ok(()) => {
+                futures_lite::future::or(
+                    futures_lite::future::or(wait_for_stop(&signals), scan),
+                    futures_lite::future::or(native, pump),
+                )
+                .await
+            }
         };
-        let result = futures_lite::future::or(
-            futures_lite::future::or(stop, scan),
-            futures_lite::future::or(native, pump),
-        )
-        .await;
         bus.requests.close();
         manager.fence();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -178,6 +201,17 @@ fn run(args: Args) -> io::Result<()> {
         result
     }))
 }
+async fn wait_for_stop(signals: &async_io::Async<SignalFd>) -> io::Result<()> {
+    signals
+        .read_with(|signal| {
+            signal
+                .read_signal()?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
+        })
+        .await?;
+    Ok(())
+}
+
 async fn native_events(
     manager: Arc<Manager>,
     control: Option<linux_vt::Control>,

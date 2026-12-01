@@ -36,7 +36,11 @@ this daemon on real devices as a substitute for isolated source tests.
 
 `--bus-address`, `--manifest-directory` and `--lock-file` select explicit private
 test fixtures. Normal defaults use the system bus, `/etc/seat-contextd/manifest`
-and `/run/seat-contextd.lock`. Manifests contain protected root-owned control socket
+and `/run/seat-contextd.lock`. With `--ready-fd 3`, the daemon writes one newline
+and closes the inherited pipe after every configured control socket has accepted
+a root-authenticated connection and its own API is ready. The probe sends no
+request and does not require providers to have started accepting queued work.
+This is a startup barrier (15-second socket wait), not runtime health tracking. Manifests contain protected root-owned control socket
 paths, not programs or client-facing sockets. Service absence does not prevent
 context-daemon startup.
 

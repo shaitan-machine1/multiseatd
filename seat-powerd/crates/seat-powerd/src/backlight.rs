@@ -17,7 +17,6 @@ use uuid::Uuid;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Node {
     path: PathBuf,
-    seat: String,
     identity: (u64, u64),
     name: String,
     connector: String,
@@ -30,17 +29,15 @@ struct Entry {
 pub struct Catalog {
     entries: BTreeMap<PathBuf, Entry>,
     fixture: Option<PathBuf>,
-    udev: Option<seat_udev::Context>,
     pub changed: bool,
 }
 impl Catalog {
-    pub fn system() -> Result<Self> {
-        Ok(Self {
+    pub fn system() -> Self {
+        Self {
             entries: BTreeMap::new(),
             fixture: None,
-            udev: Some(seat_udev::Context::new().map_err(|e| err("Failed", e))?),
             changed: false,
-        })
+        }
     }
     pub fn fixture(root: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -50,7 +47,6 @@ impl Catalog {
         Ok(Self {
             entries: BTreeMap::new(),
             fixture: Some(root.join("backlights")),
-            udev: None,
             changed: false,
         })
     }
@@ -67,11 +63,8 @@ impl Catalog {
                 if fs::symlink_metadata(&path)?.file_type().is_symlink() {
                     continue;
                 }
-                let seat = fs::read_to_string(path.join("seat"))?.trim().to_owned();
-                seat_udev::SeatName::parse(seat.clone()).map_err(|e| err("Failed", e))?;
                 result.push(Self::node(
                     &path,
-                    seat,
                     fs::read_to_string(path.join("connector"))
                         .unwrap_or_default()
                         .trim()
@@ -79,26 +72,20 @@ impl Catalog {
                 )?);
             }
         } else {
-            // Shared monitor-first classification includes ordinary backlight-only
-            // nodes. A fresh scan also revalidates seat assignment before effects.
-            let context = self.udev.as_mut().expect("system catalog context");
-            let events = context.rescan().map_err(|e| err("Failed", e))?;
-            self.changed |= !events.is_empty();
-            for device in context
-                .all_devices()
-                .into_iter()
-                .filter(|d| d.kind == seat_udev::DeviceKind::Backlight)
-            {
-                let raw = udev::Device::from_syspath(&device.syspath)?;
-                let connector = raw
-                    .property_value("ID_SEAT_POWER_CONNECTOR")
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                result.push(Self::node(
-                    &device.syspath,
-                    device.seat.to_string(),
-                    connector,
-                )?);
+            let paths = match fs::read_dir("/sys/class/backlight") {
+                Ok(paths) => paths,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
+                Err(error) => return Err(error.into()),
+            };
+            for entry in paths {
+                let entry = entry?;
+                let path = match fs::canonicalize(entry.path()) {
+                    Ok(path) if path.starts_with("/sys/devices") => path,
+                    Ok(_) => return Err(err("Failed", "non-kernel backlight path")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                result.push(Self::node(&path, String::new())?);
             }
         }
         if result.len() > 256 {
@@ -106,7 +93,7 @@ impl Catalog {
         }
         Ok(result)
     }
-    fn node(path: &Path, seat: String, connector: String) -> Result<Node> {
+    fn node(path: &Path, connector: String) -> Result<Node> {
         let path = fs::canonicalize(path)?;
         let m = fs::metadata(&path)?;
         if !m.is_dir() {
@@ -119,7 +106,6 @@ impl Catalog {
             .into_owned();
         Ok(Node {
             path,
-            seat,
             identity: (m.dev(), m.ino()),
             name,
             connector,
@@ -155,16 +141,11 @@ impl Catalog {
         self.entries = next;
         Ok(())
     }
-    fn entry(&self, id: &str, seat: Option<&str>) -> Result<&Entry> {
-        let e = self
-            .entries
+    fn entry(&self, id: &str) -> Result<&Entry> {
+        self.entries
             .values()
             .find(|e| e.id == id)
-            .ok_or_else(|| err("NotFound", "unknown or retired backlight"))?;
-        if seat.is_some_and(|s| s != e.node.seat) {
-            return Err(err("NotAuthorized", "backlight belongs to another seat"));
-        }
-        Ok(e)
+            .ok_or_else(|| err("NotFound", "unknown or retired backlight"))
     }
     fn attr(entry: &Entry, name: &str, write: bool) -> io::Result<File> {
         let name = CString::new(name).unwrap();
@@ -206,11 +187,10 @@ impl Catalog {
         }
         Ok((current, maximum))
     }
-    pub fn list(&mut self, seat: Option<&str>) -> Result<Vec<BacklightRecord>> {
+    pub fn list(&mut self) -> Result<Vec<BacklightRecord>> {
         self.reconcile()?;
         self.entries
             .values()
-            .filter(|e| seat.is_none_or(|s| e.node.seat == s))
             .map(|e| {
                 let (c, m) = Self::values(e)?;
                 Ok((
@@ -224,30 +204,32 @@ impl Catalog {
             })
             .collect()
     }
-    pub fn get(&mut self, seat: Option<&str>, id: &str) -> Result<(u32, u32)> {
+    pub fn get(&mut self, id: &str) -> Result<(u32, u32)> {
         self.reconcile()?;
-        Self::values(self.entry(id, seat)?)
+        Self::values(self.entry(id)?)
     }
-    pub fn set(&mut self, seat: Option<&str>, id: &str, value: u32) -> Result<u32> {
+    pub fn set(&mut self, id: &str, value: u32) -> Result<u32> {
         self.reconcile()?;
         {
-            let entry = self.entry(id, seat)?;
+            let entry = self.entry(id)?;
             let (_, max) = Self::values(entry)?;
             if value > max {
                 return Err(err("InvalidArgument", "brightness exceeds current maximum"));
             }
         }
-        // Open against pinned directory, then re-enumerate assignment/identity
+        // Open against pinned directory, then revalidate identity
         // immediately before the actual write. Never reopen by caller path.
-        let mut attr = Self::attr(self.entry(id, seat)?, "brightness", true)?;
+        let mut attr = Self::attr(self.entry(id)?, "brightness", true)?;
         self.reconcile()?;
-        self.entry(id, seat)?;
+        if value > Self::values(self.entry(id)?)?.1 {
+            return Err(err("InvalidArgument", "brightness exceeds current maximum"));
+        }
         if self.fixture.is_some() {
             attr.set_len(0)?;
         }
         attr.write_all(value.to_string().as_bytes())?;
         self.reconcile()?;
-        let (actual, _) = Self::values(self.entry(id, seat)?)?;
+        let (actual, _) = Self::values(self.entry(id)?)?;
         self.changed = true;
         Ok(actual)
     }
@@ -256,12 +238,11 @@ impl Catalog {
 mod tests {
     use super::*;
     #[test]
-    fn bounds_seat_moves_hotplug_and_no_path_reuse() {
+    fn bounds_hotplug_and_no_path_reuse() {
         let root = tempfile::tempdir().unwrap();
         let p = root.path().join("backlights/panel");
         fs::create_dir_all(&p).unwrap();
         for (n, v) in [
-            ("seat", "seat-empty"),
             ("brightness", "5"),
             ("max_brightness", "10"),
             ("connector", "eDP-1"),
@@ -269,27 +250,18 @@ mod tests {
             fs::write(p.join(n), v).unwrap();
         }
         let mut c = Catalog::fixture(root.path()).unwrap();
-        let list = c.list(Some("seat-empty")).unwrap();
+        let list = c.list().unwrap();
         let id = &list[0].0;
         assert_eq!(list[0].3, "eDP-1");
-        assert!(c.set(Some("seat-other"), id, 6).is_err());
-        assert!(c.set(None, id, 11).is_err());
-        assert_eq!(c.set(Some("seat-empty"), id, 7).unwrap(), 7);
-        fs::write(p.join("seat"), "seat-other").unwrap();
-        assert!(c.set(Some("seat-empty"), id, 2).is_err());
-        let new = c.list(Some("seat-other")).unwrap();
-        assert_ne!(new[0].0, *id);
+        assert!(c.set(id, 11).is_err());
+        assert_eq!(c.set(id, 7).unwrap(), 7);
         fs::remove_dir_all(&p).unwrap();
-        assert!(c.get(None, &new[0].0).is_err());
+        assert!(c.get(id).is_err());
         fs::create_dir(&p).unwrap();
-        for (n, v) in [
-            ("seat", "seat-other"),
-            ("brightness", "1"),
-            ("max_brightness", "20"),
-        ] {
+        for (n, v) in [("brightness", "1"), ("max_brightness", "20")] {
             fs::write(p.join(n), v).unwrap();
         }
-        assert!(c.set(None, &new[0].0, 1).is_err());
-        assert_eq!(c.list(None).unwrap()[0].4, 1);
+        assert!(c.set(id, 1).is_err());
+        assert_eq!(c.list().unwrap()[0].4, 1);
     }
 }

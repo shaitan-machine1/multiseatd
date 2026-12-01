@@ -11,8 +11,9 @@
     <property name="BlockInhibited" type="s" access="read"/>
     <property name="DelayInhibited" type="s" access="read"/>
     <property name="LidClosed" type="i" access="read"/>
-    <signal name="PrepareForSleep"><arg name="preparing" type="b"/></signal>
-    <signal name="PrepareForShutdown"><arg name="preparing" type="b"/></signal>
+    <signal name="ActionStarting"><arg name="action" type="s"/></signal>
+    <signal name="ActionStopped"><arg name="action" type="s"/></signal>
+    <signal name="ButtonPressed"><arg name="button" type="s"/></signal>
     <signal name="BacklightsChanged"/>
   </interface>
   <interface name="org.SGLogin.SeatPowerd.Access">
@@ -21,7 +22,7 @@
     <method name="CanReboot"><arg type="s" direction="out"/></method>
     <method name="Suspend"/><method name="PowerOff"/><method name="Reboot"/>
     <method name="Inhibit"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="holder" type="h" direction="out"/></method>
-    <method name="ListInhibitors"><arg type="a(ssssuu)" direction="out"/></method>
+    <method name="ListInhibitors"><arg type="a(ssss)" direction="out"/></method>
     <method name="ListBacklights"><arg type="a(ssssuu)" direction="out"/></method>
     <method name="GetBrightness"><arg name="id" type="s" direction="in"/><arg name="current" type="u" direction="out"/><arg name="maximum" type="u" direction="out"/></method>
     <method name="SetBrightness"><arg name="id" type="s" direction="in"/><arg name="value" type="u" direction="in"/><arg name="actual" type="u" direction="out"/></method>
@@ -30,11 +31,12 @@
     <method name="CanSuspend"><arg type="s" direction="out"/></method>
     <method name="CanPowerOff"><arg type="s" direction="out"/></method>
     <method name="CanReboot"><arg type="s" direction="out"/></method>
-    <method name="Suspend"><arg name="override_blocks" type="b" direction="in"/></method>
-    <method name="PowerOff"><arg name="override_blocks" type="b" direction="in"/></method>
-    <method name="Reboot"><arg name="override_blocks" type="b" direction="in"/></method>
+    <method name="Suspend"/>
+    <method name="PowerOff"/>
+    <method name="Reboot"/>
+    <method name="PowerOffWithFlags"><arg name="flags" type="t" direction="in"/></method>
     <method name="Inhibit"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="holder" type="h" direction="out"/></method>
-    <method name="ListInhibitors"><arg type="a(ssssuu)" direction="out"/></method>
+    <method name="ListInhibitors"><arg type="a(ssss)" direction="out"/></method>
     <method name="ListBacklights"><arg type="a(ssssuu)" direction="out"/></method>
     <method name="GetBrightness"><arg type="s" direction="in"/><arg type="u" direction="out"/><arg type="u" direction="out"/></method>
     <method name="SetBrightness"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="out"/></method>

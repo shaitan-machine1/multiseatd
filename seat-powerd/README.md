@@ -39,7 +39,8 @@ that only the power header's entrypoints are exported, not dependency SDK APIs.
 Canonical [D-Bus XML](crates/lib-seat-power/dbus/org.SGLogin.SeatPowerd.xml) belongs
 to the Rust SDK. Public observation uses `org.SGLogin.SeatPowerd.Observer` at
 `/org/SGLogin/SeatPowerd`: read-only standard properties, Can* queries and
-PrepareForSleep/PrepareForShutdown(bool) signals require no authority FD.
+`ActionStarting(s)`, `ActionStopped(s)`, and `ButtonPressed(s)` signals require
+no authority FD. Can* reports backend support, not current blockers.
 
 Ordinary effect/inhibitor clients register their own exact process through
 seat-contextd and use `org.SGLogin.SeatPowerd.Access` at their returned access
@@ -49,7 +50,8 @@ Disabled contexts retain power authorization; access/context/process loss
 releases their local resources but does not cancel accepted machine operations.
 
 UID0 uses `org.SGLogin.SeatPowerd.System` at `/org/SGLogin/SeatPowerd/System`
-without a context, including explicit block override for battery safety. This
+without a context. `PowerOffWithFlags(16)` bypasses shutdown blocks, not delays;
+zero means ordinary poweroff and no other bits are supported. This
 check applies even when addressed through a different alias or unique bus name.
 Root inhibitors follow their returned FD lifetime, not desktop context lifetime.
 
@@ -67,16 +69,16 @@ Only suspend/poweroff/reboot and block/delay `sleep`, `shutdown` or canonical
 `sleep:shutdown` inhibition are supported. One operation is admitted at a time.
 Accepted means server ownership, not completed sleep. Matching new inhibitors
 are rejected during preparation. Delay is bounded (default 5s, maximum 60s).
-False signals mean preparation ended/rearm, not proof of successful sleep.
+`ActionStarting` signals admission before the bounded delay. `ActionStopped`
+means resume or post-admission end, not proof of successful sleep.
 Post-acceptance backend failure logs and resets preparation. A successful init
 handoff remains preparing until init stops the daemon; no false result is made up.
 
-The native daemon requires root and a protected control socket parent. Root-owned
-service argv selects `--power-key`, `--sleep-key`, `--lid` actions (ignore, suspend,
-poweroff, reboot); all default to ignore. Configure deliberately only after target
-validation. Unknown hardware state suppresses automatic actions. Desktops must
-not run competing automatic key/lid system actions. No idle or handle-* inhibitor
-is accepted. The control socket defaults to `/run/seat-powerd/control.sock`.
+The native daemon requires root and a protected control socket parent. Power
+and sleep keys emit one observation per evdev press, not releases or repeats;
+lid state is an observable property. Neither starts an action. No idle or
+handle-* inhibitor is accepted. The control socket defaults to
+`/run/seat-powerd/control.sock`. A powerd restart invalidates held inhibitors.
 
 Suspend uses kernel mem, optional kernel-default/s2idle/deep, and one wakeup-count
 attempt. Poweroff/reboot use the fixed orderly s6-linux-init adapter only when
@@ -84,9 +86,9 @@ its path/ownership and /sbin/init identity pass checks. No forced syscalls,
 systemd/elogind/vendor hook scan, session teardown or arbitrary request argv.
 Actual target acceptance/installation is separate from source work.
 
-Backlight IDs are authorized current kernel identities scoped to the access's
-seat, not caller paths or assumed Wayland connector names. Hotplug/assignment
-changes invalidate obsolete IDs. DDC/CI, keyboard backlights and battery data
+Backlights are machine-wide for authorized Access and System callers. IDs
+refer to pinned kernel identities, not caller paths or assumed Wayland
+connector names. Hotplug invalidates obsolete IDs. DDC/CI, keyboard backlights and battery data
 remain outside this API; empty kernel enumeration is normal.
 
 New project code is GPL-3.0-only. Existing consumers retain their notices/licenses;

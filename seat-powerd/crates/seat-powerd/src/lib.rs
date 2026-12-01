@@ -29,7 +29,6 @@ pub struct Config {
     pub fixture: Option<PathBuf>,
     pub delay: Duration,
     pub sleep_mode: linux::SleepMode,
-    pub policy: hardware::Policy,
 }
 struct Cleanup {
     state: Shared,
@@ -130,16 +129,16 @@ pub fn run(config: Config) -> io::Result<()> {
     let backlights = if let Some(root) = &config.fixture {
         backlight::Catalog::fixture(root)?
     } else {
-        backlight::Catalog::system().map_err(io::Error::other)?
+        backlight::Catalog::system()
     };
     let state = Rc::new(RefCell::new(State { core, backlights }));
     let mut hardware = if config.fixture.is_some() {
         None
     } else {
-        match hardware::Hardware::new(config.policy) {
+        match hardware::Hardware::new() {
             Ok(h) => Some(h),
             Err(e) => {
-                eprintln!("seat-powerd: hardware observation unavailable; actions suppressed: {e}");
+                eprintln!("seat-powerd: hardware observation unavailable: {e}");
                 None
             }
         }
@@ -154,24 +153,63 @@ pub fn run(config: Config) -> io::Result<()> {
     let bus = Bus::connect(config.address.as_deref())?;
     let ex = async_executor::LocalExecutor::new();
     let listener = async_io::Async::new(listener)?;
-    futures_lite::future::block_on(ex.run(async{
+    futures_lite::future::block_on(ex.run(async {
         // The pump must be active before RequestName/credential RPCs.
-        let work=async{
+        let work = async {
             bus.claim().await?;
-            let periodic=async{let mut scan=Instant::now();let mut retry_hardware=Instant::now()+Duration::from_secs(5);loop{
-                if STOP.load(Ordering::Acquire){return Ok(());}
-                let now=Instant::now();
-                {let mut s=state.borrow_mut();s.core.tick(now).map_err(io::Error::other)?;
-                    if s.core.events.iter().any(|e|matches!(e,seat_power::Event::PrepareForSleep(false)))&&let Some(h)=&mut hardware{h.gate.resumed(now);}
-                    if let Some(h)=&mut hardware{match h.tick(now){Ok(ops)=>{s.core.set_lid(h.gate.lid);for op in ops{if let Err(e)=s.core.request(op,false,now){eprintln!("seat-powerd: physical action rejected: {e}");}}},Err(e)=>{eprintln!("seat-powerd: input observation lost; suppressing actions: {e}");s.core.set_lid(None);hardware=None;retry_hardware=now+Duration::from_secs(5);}}}
-                    if config.fixture.is_none()&&hardware.is_none()&&now>=retry_hardware{hardware=hardware::Hardware::new(config.policy).ok();retry_hardware=now+Duration::from_secs(5);}
-                    if now>=scan{if let Err(e)=s.backlights.reconcile(){eprintln!("seat-powerd: backlight catalog observation failed: {e}");}scan=now+Duration::from_millis(500);}
-                    bus.publish(&mut s)?;
+            let periodic = async {
+                let mut scan = Instant::now();
+                let mut retry_hardware = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if STOP.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    {
+                        let mut s = state.borrow_mut();
+                        // Publish the admission edge before dispatching an effect.
+                        bus.publish(&mut s)?;
+                        s.core.tick(now).map_err(io::Error::other)?;
+                        if let Some(h) = &mut hardware {
+                            match h.tick(now) {
+                                Ok(buttons) => {
+                                    s.core.set_lid(h.lid());
+                                    s.core.events.extend(
+                                        buttons.into_iter().map(seat_power::Event::ButtonPressed),
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("seat-powerd: input observation lost: {e}");
+                                    s.core.set_lid(None);
+                                    hardware = None;
+                                    retry_hardware = now + Duration::from_secs(5);
+                                }
+                            }
+                        }
+                        if config.fixture.is_none() && hardware.is_none() && now >= retry_hardware {
+                            hardware = hardware::Hardware::new().ok();
+                            retry_hardware = now + Duration::from_secs(5);
+                        }
+                        if now >= scan {
+                            if let Err(e) = s.backlights.reconcile() {
+                                eprintln!("seat-powerd: backlight catalog observation failed: {e}");
+                            }
+                            scan = now + Duration::from_millis(500);
+                        }
+                        bus.publish(&mut s)?;
+                    }
+                    async_io::Timer::after(Duration::from_millis(10)).await;
                 }
-                async_io::Timer::after(Duration::from_millis(10)).await;
-            }};
-            futures_lite::future::or(periodic,futures_lite::future::or(bus.requests(state.clone()),controls(listener,state.clone()))).await
+            };
+            futures_lite::future::or(
+                periodic,
+                futures_lite::future::or(
+                    bus.requests(state.clone()),
+                    controls(listener, state.clone()),
+                ),
+            )
+            .await
         };
-        futures_lite::future::or(bus.pump(),work).await
+        futures_lite::future::or(bus.pump(), work).await
     }))
 }
