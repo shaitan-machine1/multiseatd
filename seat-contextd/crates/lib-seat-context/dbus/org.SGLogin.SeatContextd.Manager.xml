@@ -24,6 +24,7 @@
     <method name="GetContext"><arg name="context_id" type="s" direction="in"/><arg name="facts" type="(ssuutbbb)" direction="out"/></method>
     <method name="GetSeatMetadata"><arg name="context_id" type="s" direction="in"/><arg name="seat" type="s" direction="out"/><arg name="vt" type="u" direction="out"/></method>
     <method name="GetContextByMasterPid"><arg name="seat" type="s" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="start_time" type="t" direction="in"/><arg name="facts" type="(ssuutbbb)" direction="out"/></method>
+    <method name="ListSeats"><arg name="seats_and_has_vt" type="a(sb)" direction="out"/></method>
     <method name="ListContexts"><arg name="contexts" type="a(ssuutbbb)" direction="out"/></method>
     <signal name="StateChanged"><arg name="revision" type="t"/></signal>
   </interface>

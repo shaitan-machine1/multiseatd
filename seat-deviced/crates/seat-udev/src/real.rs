@@ -342,7 +342,8 @@ pub fn static_direct_nodes() -> Result<Vec<PathBuf>, Error> {
     discover_static_direct_access_nodes(&model, Path::new("/run/udev/static_node-tags/uaccess"))
 }
 
-fn enumerate_devices() -> Result<Vec<SeatDevice>, Error> {
+/// Read a fresh device catalog without opening devices or setting up a monitor.
+pub fn enumerate_devices() -> Result<Vec<SeatDevice>, Error> {
     let mut enumerator = Enumerator::new().map_err(Error::Udev)?;
     enumerator.match_is_initialized().map_err(Error::Udev)?;
     let mut devices = Vec::new();

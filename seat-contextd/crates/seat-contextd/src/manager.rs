@@ -503,6 +503,18 @@ impl Manager {
         }
         found.ok_or_else(|| Error::new(ErrorKind::NotFound, "no live context for exact master"))
     }
+    /// Known context seats and whether the daemon owns any VTs on that seat.
+    pub fn list_seats(&self) -> Result<Vec<(String, bool)>> {
+        let mut seats = BTreeMap::new();
+        if !self.vts.is_empty() {
+            seats.insert(VT_SEAT.to_owned(), true);
+        }
+        for context in self.list_contexts()? {
+            seats.entry(context.seat).or_insert(false);
+        }
+        Ok(seats.into_iter().collect())
+    }
+
     pub fn list_contexts(&self) -> Result<Vec<ContextInfo>> {
         let contexts: Vec<_> = self
             .state

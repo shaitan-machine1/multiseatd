@@ -384,6 +384,10 @@ async fn dispatch(
                 .method_return()
                 .append1(manager.by_master(&seat, pid, start)?))
         }
+        "ListSeats" => {
+            arguments::<()>(message)?;
+            Ok(message.method_return().append1(manager.list_seats()?))
+        }
         "ListContexts" => {
             arguments::<()>(message)?;
             Ok(message.method_return().append1(manager.list_contexts()?))
