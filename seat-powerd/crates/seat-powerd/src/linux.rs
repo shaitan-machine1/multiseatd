@@ -22,21 +22,74 @@ pub trait Effects: Send + Sync + 'static {
     fn supported(&self, operation: Operation) -> io::Result<bool>;
     fn execute(&self, operation: Operation) -> io::Result<Outcome>;
 }
-/// Fixed orderly adapter; no request-selected argv, shell, forced syscall or hooks.
-/// s6-linux-init uses the supervised shutdown procedure, not `reboot -f`.
+/// Use the platform's fixed orderly commands, not a shell or forced syscall.
 pub struct Linux {
     power: PathBuf,
     mode: SleepMode,
-    adapter: PathBuf,
-    fixture: bool,
+    recording: Option<PathBuf>,
+}
+
+fn orderly_command(operation: Operation) -> Option<&'static Path> {
+    match operation {
+        Operation::PowerOff => Some(Path::new("/usr/bin/poweroff")),
+        Operation::Reboot => Some(Path::new("/usr/bin/reboot")),
+        Operation::Suspend => None,
+    }
+}
+
+// Dinit (among others) installs symlink aliases. Check each link and its
+// directory, and use the original name at exec: utilities can dispatch on it.
+fn orderly_available(mut path: PathBuf) -> io::Result<bool> {
+    for _ in 0..16 {
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid power command path"))?;
+        seat_control::server::root_directory(dir)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if metadata.uid() == 0 && metadata.is_symlink() {
+            path = dir.join(fs::read_link(&path)?);
+            continue;
+        }
+        if metadata.uid() != 0
+            || !metadata.is_file()
+            || metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o111 == 0
+        {
+            return Err(io::Error::other("unsafe orderly power command"));
+        }
+        return Ok(true);
+    }
+    Err(io::Error::other(
+        "too many symlinks in orderly power command",
+    ))
+}
+
+fn run_orderly(path: &Path) -> io::Result<Outcome> {
+    let status = Command::new(path)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "orderly power command exited {status}"
+        )));
+    }
+    Ok(Outcome::InitHandoff)
 }
 impl Linux {
     pub fn system(mode: SleepMode) -> Self {
         Self {
             power: "/sys/power".into(),
             mode,
-            adapter: "/usr/bin/s6-linux-init-shutdown".into(),
-            fixture: false,
+            recording: None,
         }
     }
     /// Explicit disposable fixture: effects only append to recording file. Kernel
@@ -49,8 +102,7 @@ impl Linux {
         Ok(Self {
             power: root.join("power"),
             mode,
-            adapter: root.join("effects"),
-            fixture: true,
+            recording: Some(root.join("effects")),
         })
     }
     fn read(&self, name: &str) -> io::Result<String> {
@@ -69,34 +121,10 @@ impl Linux {
     fn write(&self, name: &str, value: &str) -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
-            .truncate(self.fixture)
+            .truncate(self.recording.is_some())
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(self.power.join(name))?;
         f.write_all(value.as_bytes())
-    }
-    fn adapter_ready(&self) -> io::Result<bool> {
-        if self.fixture {
-            return Ok(true);
-        }
-        let metadata = match fs::symlink_metadata(&self.adapter) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        seat_control::server::root_directory(self.adapter.parent().unwrap())?;
-        if !metadata.is_file()
-            || metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-            || metadata.mode() & 0o111 == 0
-        {
-            return Err(io::Error::other("unsafe fixed init adapter"));
-        }
-        // The selected adapter is only meaningful for the verified s6 init.
-        let init = fs::canonicalize("/sbin/init")?;
-        if init != Path::new("/usr/bin/s6-init") {
-            return Err(io::Error::other("fixed adapter requires /usr/bin/s6-init"));
-        }
-        Ok(true)
     }
     fn sleep_supported(&self) -> io::Result<bool> {
         if !self.read("state")?.split_whitespace().any(|s| s == "mem") {
@@ -126,10 +154,10 @@ impl Linux {
 }
 impl Effects for Linux {
     fn supported(&self, operation: Operation) -> io::Result<bool> {
-        if operation == Operation::Suspend {
-            self.sleep_supported()
-        } else {
-            self.adapter_ready()
+        match orderly_command(operation) {
+            None => self.sleep_supported(),
+            Some(_) if self.recording.is_some() => Ok(true),
+            Some(path) => orderly_available(path.to_path_buf()),
         }
     }
     fn execute(&self, operation: Operation) -> io::Result<Outcome> {
@@ -139,60 +167,41 @@ impl Effects for Linux {
                 "operation not supported",
             ));
         }
-        if self.fixture {
+        if let Some(recording) = &self.recording {
             let mut f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&self.adapter)?;
+                .open(recording)?;
             writeln!(f, "{}", operation.method())?;
         }
-        if operation == Operation::Suspend {
-            if self.mode != SleepMode::KernelDefault {
-                self.write(
-                    "mem_sleep",
-                    if self.mode == SleepMode::Deep {
-                        "deep"
-                    } else {
-                        "s2idle"
-                    },
-                )?;
-            }
-            let count = self.read("wakeup_count")?;
-            count
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| io::Error::other("invalid wakeup_count"))?;
-            // One attempt only. EBUSY/EINVAL after wakeup activity is a real failure;
-            // never loop or kill a kernel write that is suspended until resume.
-            self.write("wakeup_count", count.trim())?;
-            self.write("state", "mem")?;
-            Ok(Outcome::Resumed)
-        } else if self.fixture {
-            Ok(Outcome::InitHandoff)
-        } else {
-            self.adapter_ready()?;
-            let flag = if operation == Operation::PowerOff {
-                "-p"
+        if let Some(path) = orderly_command(operation) {
+            return if self.recording.is_some() {
+                Ok(Outcome::InitHandoff)
             } else {
-                "-r"
+                run_orderly(path)
             };
-            let status = Command::new(&self.adapter)
-                .args([flag, "now"])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("LANG", "C")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "orderly init adapter exited {status}"
-                )));
-            }
-            Ok(Outcome::InitHandoff)
         }
+        if self.mode != SleepMode::KernelDefault {
+            self.write(
+                "mem_sleep",
+                if self.mode == SleepMode::Deep {
+                    "deep"
+                } else {
+                    "s2idle"
+                },
+            )?;
+        }
+        let count = self.read("wakeup_count")?;
+        count
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| io::Error::other("invalid wakeup_count"))?;
+        // One attempt only. EBUSY/EINVAL after wakeup activity is a real failure;
+        // never loop or kill a kernel write that is suspended until resume.
+        self.write("wakeup_count", count.trim())?;
+        self.write("state", "mem")?;
+        Ok(Outcome::Resumed)
     }
 }
 #[cfg(test)]
@@ -227,6 +236,35 @@ mod tests {
         assert!(!backend.supported(Operation::Suspend).unwrap());
         assert!(backend.execute(Operation::Suspend).is_err());
     }
+    #[test]
+    fn orderly_commands_use_the_alias_and_no_arguments_and_report_failure() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            orderly_command(Operation::PowerOff),
+            Some(Path::new("/usr/bin/poweroff"))
+        );
+        assert_eq!(
+            orderly_command(Operation::Reboot),
+            Some(Path::new("/usr/bin/reboot"))
+        );
+        assert_eq!(orderly_command(Operation::Suspend), None);
+        let helper = d.path().join("shutdown");
+        let poweroff = d.path().join("poweroff");
+        let reboot = d.path().join("reboot");
+        fs::write(&helper, "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 99\ncase $0 in */poweroff) exit 0;; */reboot) exit 42;; *) exit 98;; esac\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("shutdown", &poweroff).unwrap();
+        symlink("shutdown", &reboot).unwrap();
+        assert_eq!(run_orderly(&poweroff).unwrap(), Outcome::InitHandoff);
+        assert!(run_orderly(&reboot).unwrap_err().to_string().contains("42"));
+        assert_eq!(
+            run_orderly(&d.path().join("missing")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(orderly_available(poweroff).is_err()); // Cannot trust /tmp as root command storage.
+    }
+
     #[test]
     fn invalid_count_is_error_not_unsupported() {
         let d = tempfile::tempdir().unwrap();

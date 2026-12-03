@@ -86,9 +86,12 @@ it after initialization and after claiming both `org.SGLogin.SeatPowerd` and
 A powerd restart invalidates held inhibitors.
 
 Suspend uses kernel mem, optional kernel-default/s2idle/deep, and one wakeup-count
-attempt. Poweroff/reboot use the fixed orderly s6-linux-init adapter only when
-its path/ownership and /sbin/init identity pass checks. No forced syscalls,
-systemd/elogind/vendor hook scan, session teardown or arbitrary request argv.
+attempt. Poweroff and reboot delegate to the installed `/usr/bin/poweroff` or
+`/usr/bin/reboot` respectively, without arguments. The executable and any
+aliases must be in root-owned non-writable-by-others directories; symlink
+aliases are invoked by their original names. Missing commands are unsupported;
+execution failures are reported. No forced fallback, hook scan, session
+teardown or arbitrary request argv.
 Actual target acceptance/installation is separate from source work.
 
 Backlights are machine-wide for authorized Access and System callers. IDs
