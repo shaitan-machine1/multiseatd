@@ -9,7 +9,8 @@ use bus::{Bus, Shared, State};
 use seat_control::{Status, lifecycle::Association, server::Socket};
 use std::{
     cell::RefCell,
-    io,
+    fs::File,
+    io::{self, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     rc::Rc,
@@ -29,6 +30,7 @@ pub struct Config {
     pub fixture: Option<PathBuf>,
     pub delay: Duration,
     pub sleep_mode: linux::SleepMode,
+    pub ready: Option<File>,
 }
 struct Cleanup {
     state: Shared,
@@ -157,6 +159,11 @@ pub fn run(config: Config) -> io::Result<()> {
         // The pump must be active before RequestName/credential RPCs.
         let work = async {
             bus.claim().await?;
+            // The bus pump and request queue are active, and all request state is
+            // initialized. Calls can be dispatched once this startup task yields.
+            if let Some(mut pipe) = config.ready {
+                pipe.write_all(b"\n")?;
+            }
             let periodic = async {
                 let mut scan = Instant::now();
                 let mut retry_hardware = Instant::now() + Duration::from_secs(5);

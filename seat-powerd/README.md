@@ -78,7 +78,12 @@ The native daemon requires root and a protected control socket parent. Power
 and sleep keys emit one observation per evdev press, not releases or repeats;
 lid state is an observable property. Neither starts an action. No idle or
 handle-* inhibitor is accepted. The control socket defaults to
-`/run/seat-powerd/control.sock`. A powerd restart invalidates held inhibitors.
+`/run/seat-powerd/control.sock`. The socket can accept connections before the
+power D-Bus routes are ready. Supervisors can pass `--ready-fd FD` with an
+inherited write-only pipe (FD >= 3); the daemon writes one newline and closes
+it after initialization and after claiming both `org.SGLogin.SeatPowerd` and
+`org.SGLogin.SeatPowerd.System`. Startup failure does not send a notification.
+A powerd restart invalidates held inhibitors.
 
 Suspend uses kernel mem, optional kernel-default/s2idle/deep, and one wakeup-count
 attempt. Poweroff/reboot use the fixed orderly s6-linux-init adapter only when
