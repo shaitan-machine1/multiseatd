@@ -4,7 +4,8 @@
 activation/foreground policy. A seat service provider owns the resources it
 opens for those contexts. It runs independently: the context manager neither
 starts the provider nor proxies its application protocol. `seat-deviced` and
-`seat-powerd` are providers.
+`seat-powerd` are providers. See [Opening seat services from
+clients](seat-service-client-contract.md) for the library side of this contract.
 
 ## Register a provider
 

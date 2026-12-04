@@ -14,6 +14,7 @@ service providers.
 
 ## Integration contracts
 
+- [Opening seat services from clients](docs/seat-service-client-contract.md)
 - [Seat service provider contract](docs/seat-service-provider-contract.md)
 - [Greeter seat contract](docs/greeter-seat-contract.md)
 
