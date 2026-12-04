@@ -1,5 +1,5 @@
 //! C entrypoints for native C libseat. The Rust API owns the implementation.
-use crate::{Client, ErrorKind, authority_from_environment};
+use context_core::{Client, ErrorKind, authority_from_environment};
 use std::{
     cell::RefCell,
     ffi::{CString, c_char},

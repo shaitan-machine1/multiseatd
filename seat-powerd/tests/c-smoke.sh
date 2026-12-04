@@ -18,5 +18,6 @@ c++ -std=c++17 -Wall -Wextra -Werror -I"$stage/usr/include" -c "$work/header.cc"
 grep -oE 'seat_power_[a-z_]+\(' "$stage/usr/include/seat-power.h" | tr -d '(' | sort -u > "$work/expected"
 nm -D --defined-only "$stage/usr/lib/libseat_power.so" | awk '{print $3}' | sort > "$work/actual"
 diff -u "$work/expected" "$work/actual"
-if readelf -d "$stage/usr/lib/libseat_power.so" | grep 'NEEDED' | grep -E 'lib(pam|systemd|elogind|polkit)'; then exit 1; fi
+readelf -d "$stage/usr/lib/libseat_power.so" | grep 'SONAME' | grep -F '[libseat_power.so]'
+if readelf -d "$stage/usr/lib/libseat_power.so" | grep 'NEEDED' | grep -E 'lib(pam|systemd|elogind|polkit|seat_context)'; then exit 1; fi
 printf '%s\n' 'PASS: power SDK C/C++ header, invalid-mode runtime and exact exports (no bus/effects)'

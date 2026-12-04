@@ -1,7 +1,6 @@
 //! Synchronous all-seat native SDK. No executor, hidden thread or autostart.
 //! Handles pin a root-owned unique bus owner and are creating-process affine.
 pub mod contract;
-mod ffi;
 mod id;
 pub mod launch;
 pub use contract::{

@@ -46,8 +46,9 @@ context-daemon startup.
 
 ## Components
 
-- `lib-seat-context`: synchronous Rust API and the C `seat_context_open_seatd()`
-  bootstrap. Trusted services retain their authority FD and environment variable.
+- `lib-seat-context`: synchronous Rust SDK. Trusted services retain their
+  authority FD and environment variable.
+- `lib-seat-context-c`: C `seat_context_open_seatd()` bootstrap around the Rust SDK.
 - `seat-control`: bounded native control codec, SCM_RIGHTS transport and reusable
   shadow-context lifecycle; optional server-side async integration, no VT policy.
 - `linux-vt`: explicitly owned native VT thread and terminal lifecycle.

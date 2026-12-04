@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "seat-contextd/crates/lib-seat-context",
+    "seat-contextd/crates/lib-seat-context-c",
     "seat-contextd/crates/linux-vt",
     "seat-contextd/crates/seat-contextd",
     "seat-contextd/crates/seat-control",
@@ -52,6 +53,4 @@ seat-udev = { path = "seat-deviced/crates/seat-udev" }
 server-execution = { path = "seat-deviced/crates/server-execution" }
 
 [profile.release]
-# Cross-crate ThinLTO exposes the context C exports from the power shared library
-# when the context crate is a local workspace dependency.
 lto = false

@@ -3,7 +3,7 @@ LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 CARGO ?= cargo
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),../target)
-PACKAGES := -p seat-contextd -p seat-wrapper -p lib-seat-context -p seat-control -p linux-vt
+PACKAGES := -p seat-contextd -p seat-wrapper -p lib-seat-context -p lib-seat-context-c -p seat-control -p linux-vt
 
 .PHONY: all check sdk clean
 all:
@@ -14,7 +14,7 @@ check:
 	$(CARGO) clippy --locked $(PACKAGES) --all-targets --all-features --target-dir "$(TARGET_DIR)" -- -D warnings
 # Explicit SDK staging only: never starts/configures a daemon or edits the host.
 sdk:
-	$(CARGO) build --locked --release -p lib-seat-context --target-dir "$(TARGET_DIR)"
+	$(CARGO) build --locked --release -p lib-seat-context-c --target-dir "$(TARGET_DIR)"
 	install -d $(DESTDIR)$(LIBDIR)/pkgconfig $(DESTDIR)$(INCLUDEDIR)
 	install -m755 "$(TARGET_DIR)/release/libseat_context.so" $(DESTDIR)$(LIBDIR)/libseat_context.so
 	install -m644 crates/lib-seat-context/include/seat-context.h $(DESTDIR)$(INCLUDEDIR)/seat-context.h

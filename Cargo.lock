@@ -429,6 +429,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lib-seat-context-c"
+version = "0.1.0"
+dependencies = [
+ "dbus",
+ "lib-seat-context",
+ "libc",
+]
+
+[[package]]
 name = "lib-seat-power"
 version = "0.1.0"
 dependencies = [

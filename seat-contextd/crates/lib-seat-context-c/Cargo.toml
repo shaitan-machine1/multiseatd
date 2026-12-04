@@ -1,0 +1,15 @@
+[package]
+name = "lib-seat-context-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "seat_context"
+crate-type = ["cdylib"]
+
+[dependencies]
+context-core = { package = "lib-seat-context", path = "../lib-seat-context" }
+dbus.workspace = true
+libc.workspace = true
