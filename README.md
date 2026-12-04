@@ -14,8 +14,8 @@ service providers.
 
 ## Integration contracts
 
-- [Seat service provider contract](https://github.com/shaitan-machine1/sglogin/blob/master/docs/seat-service-provider-contract.md)
-- [Greeter seat contract](https://github.com/shaitan-machine1/sglogin/blob/master/docs/greeter-seat-contract.md)
+- [Seat service provider contract](docs/seat-service-provider-contract.md)
+- [Greeter seat contract](docs/greeter-seat-contract.md)
 
 ## Build and test
 
