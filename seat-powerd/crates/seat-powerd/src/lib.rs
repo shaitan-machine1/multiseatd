@@ -78,12 +78,12 @@ async fn controls(listener: async_io::Async<UnixListener>, state: Shared) -> io:
                 .operation()
                 .map_err(|_| Status::InvalidArgument)
                 .and_then(|op| state.borrow_mut().core.control(association, op));
-            let (status, payload) = match result {
-                Ok(p) => (Status::Success, p),
-                Err(s) => (s, format!("{s:?}").into_bytes()),
+            let (status, payload, fd) = match result {
+                Ok(fd) => (Status::Success, Vec::new(), fd),
+                Err(s) => (s, format!("{s:?}").into_bytes(), None),
             };
             if socket
-                .send(request.response(status, payload, None)?)
+                .send(request.response(status, payload, fd)?)
                 .await
                 .is_err()
             {

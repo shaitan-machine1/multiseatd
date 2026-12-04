@@ -47,7 +47,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let client = Client::for_address(address, Duration::from_secs(3))?;
     if mode == "master" {
-        let context = client.create_context("seat-master-fixture", 0)?;
+        let context = client.open_context("seat-master-fixture", 0)?;
         let text = context.id.to_string();
         use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
         sendmsg::<()>(
@@ -84,7 +84,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     assert!(client.list_contexts()?.is_empty());
-    let context = client.create_context("seat/empty:空", 0)?;
+    let context = client.open_context("seat/empty:空", 0)?;
     let duplicate = context.as_fd().try_clone_to_owned()?;
     assert_ne!(
         unsafe { libc::fcntl(context.as_fd().as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -113,7 +113,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.move_to_foreground(context.id).unwrap_err().name(),
         Some(ErrorKind::InvalidArgument.name())
     );
-    let other = client.create_context(&facts.seat, 0)?;
+    let other = client.open_context(&facts.seat, 0)?;
     assert_eq!(
         client
             .get_context_by_master_pid(&facts.seat, facts.master_pid, facts.master_start_time)
@@ -136,7 +136,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     launch::inheritable(context.as_fd(), false)?;
     assert!(inherited.success());
     let denied = client
-        .open_connection("unconfigured-fixture", context.as_fd(), &[])
+        .open_service("unconfigured-fixture", &[], context.as_fd())
         .unwrap_err();
     // The mount-isolated fixture has protected root-owned manifest ancestors;
     // the userns-only fallback deliberately has no usable manifest directory.
@@ -146,15 +146,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ErrorKind::NotAuthorized // userns fallback has no protected root tree
     };
     assert_eq!(denied.name(), Some(expected.name()));
-    client.remove_context(context.as_fd())?;
-    client.remove_context(duplicate.as_fd())?;
+    client.close_context_by_id(context.id)?;
+    assert_eq!(
+        client
+            .open_service("unconfigured-fixture", &[], duplicate.as_fd())
+            .unwrap_err()
+            .name(),
+        Some(ErrorKind::NotAuthorized.name())
+    );
     assert_eq!(
         client.get_context(context.id).unwrap_err().name(),
         Some(ErrorKind::NotFound.name())
     );
     drop(context);
     drop(duplicate);
-    client.remove_context(other.as_fd())?;
+    client.close_context_by_id(other.id)?;
     drop(other);
     let (parent, child_socket) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -209,7 +215,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(10));
     }
     // New contexts are not accidentally bound to retired authority identities.
-    let fresh = client.create_context("seat-final-close", 0)?;
+    let fresh = client.open_context("seat-final-close", 0)?;
     let id = fresh.id;
     drop(fresh);
     let deadline = Instant::now() + Duration::from_secs(2);

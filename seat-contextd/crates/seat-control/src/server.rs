@@ -114,14 +114,37 @@ impl Association {
         self.socket.exchange(Frame::request(id, operation)?).await
     }
 }
+#[derive(Default)]
+struct Link {
+    association: Option<Association>,
+    // Lost associations are not withdrawal receipts. The manager retains
+    // these contexts (bounded by MAX_CONTEXTS) rather than claiming closure.
+    unconfirmed: BTreeSet<Uuid>,
+}
+impl Link {
+    fn lose(&mut self) {
+        if let Some(association) = self.association.take() {
+            self.unconfirmed.extend(association.contexts);
+        }
+    }
+    fn check(&self, context: Uuid) -> io::Result<()> {
+        if self.unconfirmed.contains(&context) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "provider cleanup is unconfirmed after control loss",
+            ));
+        }
+        Ok(())
+    }
+}
 struct Session<'a> {
-    association: &'a mut Option<Association>,
+    link: &'a mut Link,
     armed: bool,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.association.take();
+            self.link.lose();
         }
     }
 }
@@ -131,7 +154,7 @@ impl Drop for Session<'_> {
 /// an unmatched reply for the next caller. No business operation is auto-retried.
 pub struct Client {
     path: PathBuf,
-    association: Mutex<Option<Association>>,
+    link: Mutex<Link>,
 }
 impl Client {
     pub fn from_manifest(directory: &Path, service: &str) -> io::Result<Self> {
@@ -182,7 +205,7 @@ impl Client {
         }
         Ok(Self {
             path: PathBuf::from(endpoint),
-            association: Mutex::new(None),
+            link: Mutex::default(),
         })
     }
     /// Check that the manifest endpoint is listening. This does not introduce a
@@ -201,33 +224,43 @@ impl Client {
     /// Nonblocking observation for the daemon's own control-loss source. Never
     /// reads another in-flight request's reply or waits behind its transport lock.
     pub fn observe_disconnect(&self) -> io::Result<bool> {
-        let Some(mut guard) = self.association.try_lock() else {
+        let Some(mut guard) = self.link.try_lock() else {
             return Ok(false);
         };
-        let Some(association) = guard.as_ref() else {
+        let Some(association) = guard.association.as_ref() else {
             return Ok(false);
         };
-        if association.socket.idle_connection_lost()? {
-            guard.take();
-            return Ok(true);
+        match association.socket.idle_connection_lost() {
+            Ok(false) => Ok(false),
+            result => {
+                guard.lose();
+                result
+            }
         }
-        Ok(false)
     }
-    pub async fn request(
+    pub async fn open_service(
         &self,
         operation: Operation,
         seat: &str,
         enabled: bool,
         at: Instant,
     ) -> io::Result<Frame> {
+        if !matches!(operation, Operation::OpenService { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected open_service",
+            ));
+        }
         // Expired unadmitted lock waits never introduce contexts or run work later.
-        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
+        let context = operation.context();
+        let mut guard = deadline(at, async { Ok(self.link.lock().await) }).await?;
+        guard.check(context)?;
         let mut session = Session {
-            association: &mut guard,
+            link: &mut guard,
             armed: true,
         };
         let result = deadline(at, async {
-            if session.association.is_none() {
+            if session.link.association.is_none() {
                 let parent = self.path.parent().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no parent")
                 })?;
@@ -235,17 +268,17 @@ impl Client {
                 // Local Unix connect performs no peer application work. Authenticate
                 // after connect; protected parents prevent unprivileged substitution.
                 let stream = UnixStream::connect(&self.path)?;
-                *session.association = Some(Association {
+                session.link.association = Some(Association {
                     socket: Socket::new(stream)?,
                     contexts: BTreeSet::new(),
                     next: 1,
                 });
             }
             let association = session
+                .link
                 .association
                 .as_mut()
                 .expect("association initialized");
-            let context = operation.context();
             if !association.contexts.contains(&context) {
                 if association.contexts.len() >= crate::MAX_CONTEXTS {
                     return Err(io::Error::new(
@@ -253,6 +286,9 @@ impl Client {
                         "shadow context limit",
                     ));
                 }
+                // Record the possible introduction before sending it. An
+                // uncertain result must never become a successful no-op close.
+                association.contexts.insert(context);
                 let opened = association
                     .call(&Operation::OpenContext {
                         context,
@@ -261,20 +297,22 @@ impl Client {
                     })
                     .await?;
                 if opened.status != Status::Success {
+                    if matches!(
+                        opened.status,
+                        Status::WithdrawalFailed | Status::CriticalFailure
+                    ) {
+                        return Err(effect_error("context introduction", &opened));
+                    }
+                    association.contexts.remove(&context);
                     return Ok(opened);
                 }
-                if !opened.payload.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected context-open reply data",
-                    ));
-                }
-                association.contexts.insert(context);
             }
-            let closing = matches!(operation, Operation::CloseContext(_));
             let reply = association.call(&operation).await?;
-            if closing && reply.status == Status::Success {
-                association.contexts.remove(&context);
+            if matches!(
+                reply.status,
+                Status::WithdrawalFailed | Status::CriticalFailure
+            ) {
+                return Err(effect_error("service open", &reply));
             }
             Ok(reply)
         })
@@ -288,72 +326,46 @@ impl Client {
     /// State changes apply only to already-introduced contexts. Never connect to
     /// an absent service just because a context changes policy.
     pub async fn update_if_attached(&self, operation: Operation, at: Instant) -> io::Result<()> {
-        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
-        let Some(association) = guard.as_ref() else {
-            return Ok(());
-        };
-        if !association.contexts.contains(&operation.context()) {
-            return Ok(());
-        }
-        let mut session = Session {
-            association: &mut guard,
-            armed: true,
-        };
-        let reply = deadline(at, session.association.as_mut().unwrap().call(&operation)).await?;
-        session.armed = false;
-        if reply.status != Status::Success {
-            return Err(io::Error::other(format!(
-                "context transition failed: {:?}: {}",
-                reply.status,
-                String::from_utf8_lossy(&reply.payload)
-            )));
-        }
-        if !reply.payload.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected transition reply data",
-            ));
-        }
-        Ok(())
+        self.transition(operation, at).await
     }
     /// Cleanup must not lazily reconnect or introduce a context just to close it.
     pub async fn close_if_attached(&self, context: Uuid, at: Instant) -> io::Result<()> {
-        let mut guard = deadline(at, async { Ok(self.association.lock().await) }).await?;
-        let Some(association) = guard.as_mut() else {
-            return Ok(());
-        };
-        if !association.contexts.contains(&context) {
+        self.transition(Operation::CloseContext(context), at).await
+    }
+    async fn transition(&self, operation: Operation, at: Instant) -> io::Result<()> {
+        let context = operation.context();
+        let mut guard = deadline(at, async { Ok(self.link.lock().await) }).await?;
+        guard.check(context)?;
+        if !guard
+            .association
+            .as_ref()
+            .is_some_and(|a| a.contexts.contains(&context))
+        {
             return Ok(());
         }
         let mut session = Session {
-            association: &mut guard,
+            link: &mut guard,
             armed: true,
         };
-        let reply = deadline(
-            at,
-            session
-                .association
-                .as_mut()
-                .unwrap()
-                .call(&Operation::CloseContext(context)),
-        )
-        .await?;
-        session.armed = false;
+        let association = session.link.association.as_mut().unwrap();
+        let reply = deadline(at, association.call(&operation)).await?;
         if reply.status != Status::Success {
-            return Err(io::Error::other(format!(
-                "close_context failed: {:?}: {}",
-                reply.status,
-                String::from_utf8_lossy(&reply.payload)
-            )));
+            session.armed = !matches!(reply.status, Status::Busy | Status::NotReady);
+            return Err(effect_error("context transition", &reply));
         }
-        session
-            .association
-            .as_mut()
-            .unwrap()
-            .contexts
-            .remove(&context);
+        if matches!(operation, Operation::CloseContext(_)) {
+            association.contexts.remove(&context);
+        }
+        session.armed = false;
         Ok(())
     }
+}
+fn effect_error(action: &str, reply: &Frame) -> io::Error {
+    io::Error::other(format!(
+        "{action} failed: {:?}: {}",
+        reply.status,
+        String::from_utf8_lossy(&reply.payload)
+    ))
 }
 /// Reject symlinked, relative, group/world-writable or non-root directory chains.
 /// Seat names never enter this path. No root-trusted symlink policy is implicit.
@@ -401,6 +413,30 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(!ran.get());
+    }
+    #[test]
+    fn lost_association_must_not_turn_close_into_a_successful_noop() {
+        let context = Uuid::now_v7();
+        let link = Link {
+            association: None,
+            unconfirmed: BTreeSet::from([context]),
+        };
+        let client = Client {
+            path: "/nonexistent/control".into(),
+            link: Mutex::new(link),
+        };
+        future::block_on(async {
+            let at = Instant::now() + std::time::Duration::from_secs(1);
+            assert!(client.close_if_attached(Uuid::now_v7(), at).await.is_ok());
+            let error = client.close_if_attached(context, at).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(
+                client
+                    .update_if_attached(Operation::DisableContext(context), at)
+                    .await
+                    .is_err()
+            );
+        });
     }
     #[test]
     fn unsafe_directory_chains_are_rejected() {

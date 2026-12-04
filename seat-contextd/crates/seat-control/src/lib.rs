@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use uuid::Uuid;
 
 pub const MAGIC: [u8; 4] = *b"SGSC";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 32;
 pub const MAX_FRAME: usize = 65_536;
 pub const MAX_PAYLOAD: usize = 4096;
@@ -22,9 +22,7 @@ pub const MAX_RESOURCES: usize = 4096;
 #[repr(u16)]
 pub enum Opcode {
     OpenContext = 1,
-    OpenConnection = 2,
-    OpenAccess = 3,
-    CloseAccess = 4,
+    OpenService = 2,
     EnableContext = 5,
     DisableContext = 6,
     CloseContext = 7,
@@ -34,9 +32,7 @@ impl TryFrom<u16> for Opcode {
     fn try_from(value: u16) -> io::Result<Self> {
         match value {
             1 => Ok(Self::OpenContext),
-            2 => Ok(Self::OpenConnection),
-            3 => Ok(Self::OpenAccess),
-            4 => Ok(Self::CloseAccess),
+            2 => Ok(Self::OpenService),
             5 => Ok(Self::EnableContext),
             6 => Ok(Self::DisableContext),
             7 => Ok(Self::CloseContext),
@@ -127,10 +123,13 @@ impl Header {
             return Err(invalid("request has a result status"));
         }
         let expected = usize::from(
-            self.reply && self.opcode == Opcode::OpenConnection && self.status == Status::Success,
+            self.reply && self.opcode == Opcode::OpenService && self.status == Status::Success,
         );
         if self.descriptors != expected {
             return Err(invalid("descriptor count does not match operation"));
+        }
+        if self.reply && self.status == Status::Success && self.payload_len != 0 {
+            return Err(invalid("successful reply must have an empty payload"));
         }
         if self.status != Status::Success && self.payload_len > MAX_PAYLOAD {
             return Err(invalid("error text exceeds limit"));
@@ -202,7 +201,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Requester {
     pub pid: u32,
     pub start_time: u64,
@@ -223,19 +222,10 @@ pub enum Operation {
         seat: String,
         enabled: bool,
     },
-    OpenConnection {
+    OpenService {
         context: Uuid,
         requester: Requester,
         payload: Vec<u8>,
-    },
-    OpenAccess {
-        context: Uuid,
-        requester: Requester,
-        payload: Vec<u8>,
-    },
-    CloseAccess {
-        context: Uuid,
-        access: Uuid,
     },
     EnableContext(Uuid),
     DisableContext(Uuid),
@@ -245,9 +235,7 @@ impl Operation {
     pub fn opcode(&self) -> Opcode {
         match self {
             Self::OpenContext { .. } => Opcode::OpenContext,
-            Self::OpenConnection { .. } => Opcode::OpenConnection,
-            Self::OpenAccess { .. } => Opcode::OpenAccess,
-            Self::CloseAccess { .. } => Opcode::CloseAccess,
+            Self::OpenService { .. } => Opcode::OpenService,
             Self::EnableContext(_) => Opcode::EnableContext,
             Self::DisableContext(_) => Opcode::DisableContext,
             Self::CloseContext(_) => Opcode::CloseContext,
@@ -255,10 +243,7 @@ impl Operation {
     }
     pub fn context(&self) -> Uuid {
         match self {
-            Self::OpenContext { context, .. }
-            | Self::OpenConnection { context, .. }
-            | Self::OpenAccess { context, .. }
-            | Self::CloseAccess { context, .. } => *context,
+            Self::OpenContext { context, .. } | Self::OpenService { context, .. } => *context,
             Self::EnableContext(id) | Self::DisableContext(id) | Self::CloseContext(id) => *id,
         }
     }
@@ -272,10 +257,7 @@ impl Operation {
                 out.extend_from_slice(seat.as_bytes());
                 out.push(u8::from(*enabled));
             }
-            Self::OpenConnection {
-                requester, payload, ..
-            }
-            | Self::OpenAccess {
+            Self::OpenService {
                 requester, payload, ..
             } => {
                 requester.validate()?;
@@ -286,10 +268,6 @@ impl Operation {
                 out.extend_from_slice(&requester.start_time.to_be_bytes());
                 out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                 out.extend_from_slice(payload);
-            }
-            Self::CloseAccess { access, .. } => {
-                validate_id(*access)?;
-                out.extend_from_slice(access.as_bytes());
             }
             _ => {}
         }
@@ -316,7 +294,7 @@ impl Operation {
                     enabled,
                 }
             }
-            Opcode::OpenConnection | Opcode::OpenAccess => {
+            Opcode::OpenService => {
                 let requester = Requester {
                     pid: u32::from_be_bytes(input.take(4)?.try_into().unwrap()),
                     start_time: u64::from_be_bytes(input.take(8)?.try_into().unwrap()),
@@ -327,24 +305,12 @@ impl Operation {
                     return Err(invalid("service payload exceeds limit"));
                 }
                 let payload = input.take(len)?.to_vec();
-                if opcode == Opcode::OpenConnection {
-                    Self::OpenConnection {
-                        context,
-                        requester,
-                        payload,
-                    }
-                } else {
-                    Self::OpenAccess {
-                        context,
-                        requester,
-                        payload,
-                    }
+                Self::OpenService {
+                    context,
+                    requester,
+                    payload,
                 }
             }
-            Opcode::CloseAccess => Self::CloseAccess {
-                context,
-                access: input.id()?,
-            },
             Opcode::EnableContext => Self::EnableContext(context),
             Opcode::DisableContext => Self::DisableContext(context),
             Opcode::CloseContext => Self::CloseContext(context),
@@ -404,25 +370,13 @@ mod tests {
                 seat: "seat/absent:空".into(),
                 enabled: false,
             },
-            Operation::OpenConnection {
-                context: id,
-                requester: Requester {
-                    pid: 42,
-                    start_time: 1,
-                },
-                payload: vec![],
-            },
-            Operation::OpenAccess {
+            Operation::OpenService {
                 context: id,
                 requester: Requester {
                     pid: 42,
                     start_time: 1,
                 },
                 payload: vec![1, 2],
-            },
-            Operation::CloseAccess {
-                context: id,
-                access: Uuid::now_v7(),
             },
             Operation::EnableContext(id),
             Operation::DisableContext(id),
@@ -452,6 +406,9 @@ mod tests {
             bad[index] ^= 1;
             assert!(Header::decode(&bad).is_err());
         }
+        let mut old = header;
+        old[4..6].copy_from_slice(&1u16.to_be_bytes());
+        assert!(Header::decode(&old).is_err());
         let mut bad = header;
         bad[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Header::decode(&bad).is_err());
@@ -465,7 +422,7 @@ mod tests {
         assert!(validate_seat("seat.unknown").is_ok());
         assert!(validate_seat("other").is_err());
         assert!(validate_seat("seat\n").is_err());
-        let op = Operation::OpenAccess {
+        let op = Operation::OpenService {
             context: Uuid::now_v7(),
             requester: Requester {
                 pid: 1,

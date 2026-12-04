@@ -1,7 +1,9 @@
 # Multiseatd
 
 This repository contains three independent SGLogin seat services. They share a
-Cargo workspace and lockfile, not a process or an installation unit.
+Cargo workspace and lockfile, not a process or an installation unit. The seat
+context manager coordinates contexts and routes requests to independent seat
+service providers.
 
 - [seat-contextd](seat-contextd/README.md) owns seat contexts, authority and VT
   coordination. It provides the context SDK and native control protocol.
@@ -9,6 +11,11 @@ Cargo workspace and lockfile, not a process or an installation unit.
   UID ACL grants and udev seat assignments.
 - [seat-powerd](seat-powerd/README.md) provides machine-power policy, FD-backed
   inhibitors and kernel backlight control, with Rust and C SDKs.
+
+## Integration contracts
+
+- [Seat service provider contract](https://github.com/shaitan-machine1/sglogin/blob/master/docs/seat-service-provider-contract.md)
+- [Greeter seat contract](https://github.com/shaitan-machine1/sglogin/blob/master/docs/greeter-seat-contract.md)
 
 ## Build and test
 

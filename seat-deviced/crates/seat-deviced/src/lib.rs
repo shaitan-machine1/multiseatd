@@ -79,7 +79,7 @@ async fn association(
         };
         let result = futures_lite::future::or(wait, lost).await?;
         let (status, payload, fd) = match result {
-            Ok(out) => (seat_control::Status::Success, out.payload, out.fd),
+            Ok(out) => (seat_control::Status::Success, Vec::new(), out.fd),
             Err(error) => (error.status, error.detail.into_bytes(), None),
         };
         socket.send(frame.response(status, payload, fd)?).await?;

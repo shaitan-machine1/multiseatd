@@ -4,8 +4,8 @@ use crate::{
     linux::{Effects, Outcome},
 };
 use seat_control::{
-    Operation as Control, Status,
-    lifecycle::{Association, Contexts, Lease},
+    Operation as Control, Requester, Status,
+    lifecycle::{Association, Contexts, Lease, ServiceLifetime},
 };
 use seat_power::{Event, InhibitorRecord, Operation, Snapshot};
 use std::{
@@ -76,9 +76,15 @@ struct Access {
     context: Uuid,
     lease: Lease,
     identity: Identity,
+    lifetime: ServiceLifetime,
+}
+impl Access {
+    fn live(&self) -> bool {
+        self.lease.is_alive() && self.lifetime.is_alive() && self.identity.alive().unwrap_or(false)
+    }
 }
 enum Owner {
-    Access(Uuid),
+    Access(Requester),
     Root,
 }
 struct Inhibitor {
@@ -98,7 +104,7 @@ struct Transition {
 }
 pub struct Core {
     contexts: Contexts,
-    accesses: BTreeMap<Uuid, Access>,
+    accesses: BTreeMap<Requester, Access>,
     inhibitors: BTreeMap<Uuid, Inhibitor>,
     effects: Arc<dyn Effects>,
     delay: Duration,
@@ -147,7 +153,7 @@ impl Core {
         &mut self,
         association: Association,
         op: Control,
-    ) -> std::result::Result<Vec<u8>, Status> {
+    ) -> std::result::Result<Option<OwnedFd>, Status> {
         let context = op.context();
         match op {
             Control::OpenContext {
@@ -159,9 +165,9 @@ impl Core {
                     return Err(Status::Stopping);
                 }
                 self.contexts.open(association, context, &seat, enabled)?;
-                Ok(vec![])
+                Ok(None)
             }
-            Control::OpenAccess {
+            Control::OpenService {
                 context,
                 requester,
                 payload,
@@ -170,6 +176,10 @@ impl Core {
                     return Err(Status::InvalidArgument);
                 }
                 let lease = self.contexts.get(association, context)?;
+                self.reap_accesses();
+                if self.accesses.contains_key(&requester) {
+                    return Err(Status::Busy);
+                }
                 if self.accesses.len() >= 4096
                     || self
                         .accesses
@@ -185,50 +195,39 @@ impl Core {
                 if !lease.is_alive() || !identity.alive().map_err(|_| Status::NotAuthorized)? {
                     return Err(Status::Stopping);
                 }
-                let id = Uuid::now_v7();
+                let (lifetime, fd) = ServiceLifetime::pair().map_err(|_| Status::NotReady)?;
                 self.accesses.insert(
-                    id,
+                    requester,
                     Access {
                         context,
                         lease,
                         identity,
+                        lifetime,
                     },
                 );
-                Ok(id.as_bytes().to_vec())
-            }
-            Control::CloseAccess { context, access } => {
-                self.contexts.get(association, context)?;
-                if let Some(a) = self.accesses.get(&access) {
-                    if a.context != context {
-                        return Err(Status::NotAuthorized);
-                    }
-                    self.remove_access(access);
-                }
-                // Unknown IDs are bounded already-closed success, never translated.
-                Ok(vec![])
+                Ok(Some(fd))
             }
             Control::EnableContext(_) => {
                 self.contexts.commit_enable(association, context)?;
-                Ok(vec![])
+                Ok(None)
             }
             Control::DisableContext(_) => {
                 self.contexts.begin_disable(association, context)?;
-                Ok(vec![])
+                Ok(None)
             }
             Control::CloseContext(_) => {
                 if self.closed.contains(&(association, context)) {
-                    return Ok(vec![]);
+                    return Ok(None);
                 }
                 self.contexts.begin_close(association, context)?;
                 self.cleanup_context(context);
                 self.contexts.commit_close(association, context)?;
                 if self.closed.len() >= 4096 {
-                    return Err(Status::LimitExceeded);
+                    self.closed.pop_first();
                 }
                 self.closed.insert((association, context));
-                Ok(vec![])
+                Ok(None)
             }
-            Control::OpenConnection { .. } => Err(Status::Unsupported),
         }
     }
     pub fn disconnect(&mut self, association: Association) {
@@ -251,25 +250,27 @@ impl Core {
             self.remove_access(id);
         }
     }
-    fn remove_access(&mut self, id: Uuid) {
+    fn remove_access(&mut self, id: Requester) {
         self.accesses.remove(&id);
         let before = self.inhibitors.len();
         self.inhibitors
             .retain(|_, i| !matches!(i.owner,Owner::Access(a)if a==id));
         self.changed |= before != self.inhibitors.len();
     }
-    pub fn authorize(&self, id: Uuid, sender: &Identity) -> Result<String> {
+    pub fn authorize(&self, sender: &Identity) -> Result<Requester> {
+        let key = sender.requester;
         let access = self
             .accesses
-            .get(&id)
-            .ok_or_else(|| err("NotAuthorized", "unknown/dead access"))?;
-        if !access.lease.is_alive() || !access.identity.matches(sender)? {
+            .get(&key)
+            .filter(|access| access.live())
+            .ok_or_else(|| err("NotAuthorized", "no live power grant for D-Bus sender"))?;
+        if !access.identity.matches(sender)? {
             return Err(err(
                 "NotAuthorized",
-                "bus sender does not match access requester",
+                "bus sender does not match power grant",
             ));
         }
-        Ok(access.lease.seat.clone())
+        Ok(key)
     }
     pub fn capability(&self, operation: Operation) -> Result<&'static str> {
         if !self.effects.supported(operation)? {
@@ -324,7 +325,7 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     pub fn inhibit(
         &mut self,
-        access: Option<Uuid>,
+        access: Option<Requester>,
         identity: &Identity,
         uid: u32,
         what: &str,
@@ -359,7 +360,9 @@ impl Core {
             ));
         }
         let owner = if let Some(id) = access {
-            self.authorize(id, identity)?;
+            if self.authorize(identity)? != id {
+                return Err(err("NotAuthorized", "bus sender does not own grant"));
+            }
             Owner::Access(id)
         } else {
             if uid != 0 {
@@ -396,16 +399,19 @@ impl Core {
             })
             .collect()
     }
-    fn reap(&mut self) -> Result<()> {
+    fn reap_accesses(&mut self) {
         let dead: Vec<_> = self
             .accesses
             .iter()
-            .filter(|(_, a)| !a.lease.is_alive() || !a.identity.alive().unwrap_or(false))
+            .filter(|(_, a)| !a.live())
             .map(|(id, _)| *id)
             .collect();
         for id in dead {
             self.remove_access(id);
         }
+    }
+    fn reap(&mut self) -> Result<()> {
+        self.reap_accesses();
         let before = self.inhibitors.len();
         self.inhibitors.retain(|_, i| {
             let mut b = 0u8;
@@ -491,24 +497,10 @@ impl Core {
             self.changed = true;
         }
     }
-    pub fn path_id(path: &str) -> Result<Uuid> {
-        let text = path
-            .strip_prefix("/org/SGLogin/SeatPowerd/access/a")
-            .filter(|s| {
-                s.len() == 32
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or_else(|| err("NotAuthorized", "invalid access path"))?;
-        let id = Uuid::parse_str(text).map_err(|e| err("InvalidArgument", e))?;
-        seat_control::validate_id(id)?;
-        Ok(id)
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seat_control::Requester;
     struct Fake {
         executed: std::sync::atomic::AtomicUsize,
         fail: bool,
@@ -544,7 +536,7 @@ mod tests {
         })
         .unwrap()
     }
-    fn setup(fail: bool) -> (Core, Arc<Fake>, Uuid, Uuid, Identity) {
+    fn setup(fail: bool) -> (Core, Arc<Fake>, Uuid, OwnedFd, Identity) {
         let f = Arc::new(Fake {
             executed: 0.into(),
             fail,
@@ -561,18 +553,18 @@ mod tests {
         )
         .unwrap();
         let i = identity();
-        let bytes = c
+        let fd = c
             .control(
                 Association(1),
-                Control::OpenAccess {
+                Control::OpenService {
                     context,
                     requester: i.requester,
                     payload: vec![],
                 },
             )
+            .unwrap()
             .unwrap();
-        let access = Uuid::from_slice(&bytes).unwrap();
-        (c, f, context, access, i)
+        (c, f, context, fd, i)
     }
     fn settle(c: &mut Core) {
         for _ in 0..200 {
@@ -585,9 +577,9 @@ mod tests {
         panic!("operation did not settle");
     }
     #[test]
-    fn disabled_context_authorized_wrong_close_denied() {
-        let (mut c, _, context, access, i) = setup(false);
-        assert_eq!(c.authorize(access, &i).unwrap(), "seat-empty");
+    fn disabled_context_and_one_live_grant_per_exact_process() {
+        let (mut c, _, context, fd, i) = setup(false);
+        assert_eq!(c.authorize(&i).unwrap(), i.requester);
         let other = Uuid::now_v7();
         c.control(
             Association(1),
@@ -598,34 +590,50 @@ mod tests {
             },
         )
         .unwrap();
+        let open = Control::OpenService {
+            context: other,
+            requester: i.requester,
+            payload: vec![],
+        };
         assert_eq!(
-            c.control(
-                Association(1),
-                Control::CloseAccess {
-                    context: other,
-                    access
-                }
-            ),
-            Err(Status::NotAuthorized)
+            c.control(Association(1), open.clone()).unwrap_err(),
+            Status::Busy
         );
+        let duplicate = fd.try_clone().unwrap();
+        drop(fd);
+        assert!(c.authorize(&i).is_ok());
+        let _inhibitor = c
+            .inhibit(Some(i.requester), &i, 1000, "sleep", "test", "why", "block")
+            .unwrap();
+        drop(duplicate);
+        assert!(c.authorize(&i).is_err());
+        let _replacement = c.control(Association(1), open).unwrap().unwrap();
+        assert!(c.inhibitors.is_empty());
+        c.control(Association(1), Control::DisableContext(other))
+            .unwrap();
+        assert!(c.authorize(&i).is_ok());
+        c.control(Association(1), Control::CloseContext(other))
+            .unwrap();
+        assert!(c.authorize(&i).is_err());
         c.control(Association(1), Control::CloseContext(context))
             .unwrap();
-        assert!(c.authorize(access, &i).is_err());
         assert_eq!(
             c.control(
                 Association(1),
                 Control::OpenContext {
                     context,
                     seat: "seat-empty".into(),
-                    enabled: false
+                    enabled: false,
                 }
-            ),
-            Err(Status::Stopping)
+            )
+            .unwrap_err(),
+            Status::Stopping
         );
     }
     #[test]
     fn block_root_override_delay_and_survival() {
-        let (mut c, f, context, access, i) = setup(true);
+        let (mut c, f, context, _service, i) = setup(true);
+        let access = i.requester;
         let block = c
             .inhibit(Some(access), &i, 1000, "shutdown", "test", "why", "block")
             .unwrap();
@@ -666,7 +674,8 @@ mod tests {
     }
     #[test]
     fn final_duplicate_close_deadline_and_rearm_after_failure() {
-        let (mut c, _, _, access, i) = setup(true);
+        let (mut c, _, _, _service, i) = setup(true);
+        let access = i.requester;
         let fd = c
             .inhibit(
                 Some(access),
@@ -697,7 +706,8 @@ mod tests {
     }
     #[test]
     fn eof_cleans_accesses_not_admitted_effect() {
-        let (mut c, f, _, access, i) = setup(false);
+        let (mut c, f, _, _service, i) = setup(false);
+        let access = i.requester;
         let _fd = c
             .inhibit(Some(access), &i, 1000, "sleep", "test", "why", "delay")
             .unwrap();
@@ -711,7 +721,8 @@ mod tests {
     }
     #[test]
     fn reject_noncontract_categories_modes_and_labels() {
-        let (mut c, _, _, a, i) = setup(false);
+        let (mut c, _, _, _service, i) = setup(false);
+        let a = i.requester;
         for what in [
             "idle",
             "handle-power-key",

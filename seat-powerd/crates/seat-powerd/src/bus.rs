@@ -29,6 +29,20 @@ pub struct State {
     pub backlights: Catalog,
 }
 pub type Shared = Rc<RefCell<State>>;
+const INTROSPECTION: &str = include_str!("../../lib-seat-power/dbus/org.SGLogin.SeatPowerd.xml");
+fn introspection(path: &str) -> String {
+    if path == SYSTEM_PATH {
+        let (_, system) = INTROSPECTION
+            .split_once("<node name=\"System\">")
+            .expect("System introspection node");
+        let (system, _) = system
+            .split_once("</node>")
+            .expect("end of System introspection node");
+        format!("<node name=\"{SYSTEM_PATH}\">{system}</node>")
+    } else {
+        INTROSPECTION.into()
+    }
+}
 pub struct Bus {
     pub connection: Arc<SyncConnection>,
     watched: async_io::Async<OwnedFd>,
@@ -243,10 +257,7 @@ async fn dispatch(
     let path = m.path().map(|s| s.to_string()).unwrap_or_default();
     let iface = m.interface().map(|s| s.to_string()).unwrap_or_default();
     let member = m.member().map(|s| s.to_string()).unwrap_or_default();
-    if path != OBJECT_PATH
-        && path != SYSTEM_PATH
-        && !path.starts_with(&format!("{OBJECT_PATH}/access/a"))
-    {
+    if path != OBJECT_PATH && path != SYSTEM_PATH {
         return Err(err("NotFound", "unknown object"));
     }
     if iface == "org.freedesktop.DBus.Peer" && member == "Ping" {
@@ -255,9 +266,7 @@ async fn dispatch(
     }
     if iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" {
         args::<()>(m)?;
-        return Ok(m.method_return().append1(include_str!(
-            "../../lib-seat-power/dbus/org.SGLogin.SeatPowerd.xml"
-        )));
+        return Ok(m.method_return().append1(introspection(&path)));
     }
     if path == OBJECT_PATH && iface == "org.freedesktop.DBus.Properties" {
         let props = properties(&state.borrow().core.snapshot());
@@ -292,11 +301,10 @@ async fn dispatch(
             return Err(err("NotAuthorized", "system route requires verified UID0"));
         }
         (Some(i), uid, None)
-    } else if iface == ACCESS {
-        let id = Core::path_id(&path)?;
+    } else if iface == ACCESS && path == OBJECT_PATH {
         let (i, uid) = credentials(m, c).await?;
-        state.borrow().core.authorize(id, &i)?;
-        (Some(i), uid, Some(id))
+        let key = state.borrow().core.authorize(&i)?;
+        (Some(i), uid, Some(key))
     } else if iface == OBSERVER && path == OBJECT_PATH {
         (None, 0, None)
     } else {

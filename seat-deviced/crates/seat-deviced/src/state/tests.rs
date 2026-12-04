@@ -57,17 +57,19 @@ fn discovery_loss_fences_permissions_rejects_creation_and_clears_acls() {
             )
             .await
             .unwrap();
-        state
+        let _fd = state
             .operate(
                 association,
                 alive.clone(),
-                Operation::OpenAccess {
+                Operation::OpenService {
                     context,
                     requester: requester(),
                     payload: acl_payload(20001),
                 },
             )
             .await
+            .unwrap()
+            .fd
             .unwrap();
         assert!(acl(&path).contains("user:20001:rw-"));
         let permission = state.records[&context].permit.as_ref().unwrap().child();
@@ -80,7 +82,7 @@ fn discovery_loss_fences_permissions_rejects_creation_and_clears_acls() {
             .operate(
                 association,
                 alive.clone(),
-                Operation::OpenAccess {
+                Operation::OpenService {
                     context,
                     requester: requester(),
                     payload: acl_payload(20002),
@@ -128,7 +130,7 @@ fn empty_contexts_acl_refcounts_and_assignment_moves() {
         std::fs::write(&path, b"disposable").unwrap();
         let nodes = Arc::new(Mutex::new(Vec::new()));
         let discovery = Discovery::fixture(nodes.clone());
-        let (events, _) = async_channel::bounded(128);
+        let (events, incoming) = async_channel::bounded(128);
         let mut state = State::new(
             discovery,
             Arc::new(Effects::new(2).unwrap()),
@@ -166,7 +168,7 @@ fn empty_contexts_acl_refcounts_and_assignment_moves() {
                 .operate(
                     association,
                     alive(),
-                    Operation::OpenAccess {
+                    Operation::OpenService {
                         context: id,
                         requester: requester(),
                         payload: acl_payload(20001),
@@ -174,7 +176,7 @@ fn empty_contexts_acl_refcounts_and_assignment_moves() {
                 )
                 .await
                 .unwrap();
-            accesses.push(Uuid::from_slice(&out.payload).unwrap());
+            accesses.push(out.fd.unwrap());
         }
         state
             .operate(association, alive(), Operation::EnableContext(a))
@@ -196,51 +198,40 @@ fn empty_contexts_acl_refcounts_and_assignment_moves() {
             .await
             .unwrap();
         assert!(acl(&path).contains("user:20001:rw-"));
-        assert_eq!(
-            state
-                .operate(
-                    association,
-                    alive(),
-                    Operation::CloseAccess {
-                        context: a,
-                        access: accesses[1]
-                    }
-                )
-                .await
-                .unwrap_err()
-                .status,
-            Status::NotAuthorized
-        );
-        state
-            .operate(
-                association,
-                alive(),
-                Operation::CloseAccess {
-                    context: b,
-                    access: accesses[1],
-                },
-            )
+        let duplicate = accesses[1].try_clone().unwrap();
+        drop(accesses.pop());
+        state.reconcile_acls("seat-empty").await.unwrap();
+        assert!(acl(&path).contains("user:20001:rw-"));
+        drop(duplicate);
+        let event = server_execution::timeout(Duration::from_secs(2), incoming.recv())
             .await
+            .unwrap()
             .unwrap();
+        let Event::AclEnded { context, key } = event else {
+            panic!("expected ACL lifetime event")
+        };
+        assert_eq!(context, b);
+        state.acl_ended(context, key).await.unwrap();
         assert!(!acl(&path).contains("user:20001:"));
         state
             .operate(association, alive(), Operation::EnableContext(a))
             .await
             .unwrap();
         assert!(acl(&path).contains("user:20001:rw-"));
-        let out = state
+        let _destination = state
             .operate(
                 association,
                 alive(),
-                Operation::OpenAccess {
+                Operation::OpenService {
                     context: c,
                     requester: requester(),
                     payload: acl_payload(20002),
                 },
             )
             .await
+            .unwrap()
+            .fd
             .unwrap();
-        assert_ne!(accesses[0].as_bytes(), out.payload.as_slice());
         state
             .operate(association, alive(), Operation::EnableContext(c))
             .await
@@ -311,7 +302,7 @@ fn final_endpoint_eof_is_independent_and_close_does_not_kill_siblings() {
                 .operate(
                     association,
                     alive(),
-                    Operation::OpenConnection {
+                    Operation::OpenService {
                         context,
                         requester: requester(),
                         payload: vec![],

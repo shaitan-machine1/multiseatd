@@ -44,6 +44,7 @@ struct Policy {
     active: bool,
     effective: bool,
     closing: bool,
+    cleanup_unconfirmed: bool,
 }
 struct Context {
     id: ContextId,
@@ -96,11 +97,8 @@ impl Manager {
         }
         Ok(Self {
             state: Mutex::new(State {
-                authorities: Authorities::new(
-                    seat_control::MAX_CONTEXTS,
-                    seat_control::MAX_CONTEXTS,
-                )
-                .map_err(authority_error)?,
+                authorities: Authorities::new(seat_control::MAX_CONTEXTS)
+                    .map_err(authority_error)?,
                 contexts: BTreeMap::new(),
                 seats: BTreeMap::new(),
                 active: BTreeMap::new(),
@@ -185,6 +183,9 @@ impl Manager {
             ));
         }
         let mut state = self.state.lock().unwrap();
+        if state.contexts.len() >= seat_control::MAX_CONTEXTS {
+            return Err(Error::new(ErrorKind::LimitExceeded, "context limit"));
+        }
         let issued = state.authorities.issue().map_err(authority_error)?;
         if let Err(error) = state.authorities.bind_master(issued.context, master) {
             state.authorities.invalidate(issued.context);
@@ -301,19 +302,6 @@ impl Manager {
         Self::changed(&mut state);
         Ok(())
     }
-    pub async fn remove_authority(&self, authority: BorrowedFd<'_>, at: Instant) -> Result<()> {
-        let id = self
-            .state
-            .lock()
-            .unwrap()
-            .authorities
-            .resolve_removal(authority)
-            .map_err(authority_error)?;
-        if !self.state.lock().unwrap().contexts.contains_key(&id) {
-            return Ok(());
-        }
-        self.remove(id, at).await
-    }
     pub async fn remove(&self, id: ContextId, at: Instant) -> Result<()> {
         let context = self.context(id)?;
         // Fence new operations and all delegated capabilities before waiting for
@@ -326,12 +314,24 @@ impl Manager {
         }
         let sequence = self.sequence(&context.seat);
         let _guard = admission(&sequence, at).await?;
+        if !self.state.lock().unwrap().contexts.contains_key(&id) {
+            // A concurrent checked close already finished cleanup.
+            return Ok(());
+        }
         let wire_id = id.to_string().parse().expect("canonical UUID");
+        let mut failure = None;
+        let mut terminal = true;
         for service in self.services() {
-            service
-                .close_if_attached(wire_id, at)
-                .await
-                .map_err(control_error)?;
+            if let Err(error) = service.close_if_attached(wire_id, at).await {
+                terminal &= error.kind() == std::io::ErrorKind::ConnectionAborted;
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            // Never release a slot with unproved withdrawal. Once only lost
+            // associations remain, periodic cleanup cannot make more progress.
+            context.policy.lock().unwrap().cleanup_unconfirmed = terminal;
+            return Err(control_error(error));
         }
         context.policy.lock().unwrap().effective = false;
         let mut state = self.state.lock().unwrap();
@@ -347,15 +347,14 @@ impl Manager {
         Self::changed(&mut state);
         Ok(())
     }
-    pub async fn open(
+    pub async fn open_service(
         &self,
         service: &str,
         authority: BorrowedFd<'_>,
         requester: Requester,
         payload: Vec<u8>,
-        connection: bool,
         at: Instant,
-    ) -> Result<(ContextId, Option<OwnedFd>)> {
+    ) -> Result<OwnedFd> {
         if payload.len() > seat_control::MAX_PAYLOAD {
             return Err(Error::invalid("service payload exceeds limit"));
         }
@@ -365,76 +364,28 @@ impl Manager {
         context.live()?;
         let client = self.service(service)?;
         let id = context.id.to_string().parse().expect("canonical UUID");
-        let operation = if connection {
-            Operation::OpenConnection {
-                context: id,
-                requester,
-                payload,
-            }
-        } else {
-            Operation::OpenAccess {
-                context: id,
-                requester,
-                payload,
-            }
+        let operation = Operation::OpenService {
+            context: id,
+            requester,
+            payload,
         };
         let enabled = context.policy.lock().unwrap().effective;
         let reply = client
-            .request(operation, &context.seat, enabled, at)
+            .open_service(operation, &context.seat, enabled, at)
             .await
             .map_err(control_error)?;
         if reply.status != Status::Success {
             return Err(status_error(reply.status, &reply.payload));
         }
-        // Publication must revalidate master/context lifetime. Dropping a failed
-        // connection reply closes its endpoint; opaque accesses remain bounded
-        // subdaemon-owned work until context cleanup (no blind retry).
+        // Publication revalidates context lifetime. On failure the reply owns
+        // and closes the client endpoint; the provider handles its peer closure.
         context.live()?;
-        let uuid = uuid_from_payload(&reply.payload)?;
-        if connection != reply.descriptor.is_some() {
-            return Err(Error::new(
+        reply.descriptor.ok_or_else(|| {
+            Error::new(
                 ErrorKind::CriticalFailure,
-                "invalid resource descriptor reply",
-            ));
-        }
-        Ok((uuid, reply.descriptor))
-    }
-    pub async fn close_access(
-        &self,
-        service: &str,
-        authority: BorrowedFd<'_>,
-        access: ContextId,
-        at: Instant,
-    ) -> Result<()> {
-        let context = self.resolve(authority)?;
-        let sequence = self.sequence(&context.seat);
-        let _guard = admission(&sequence, at).await?;
-        context.live()?;
-        let client = self.service(service)?;
-        let id = context.id.to_string().parse().expect("canonical UUID");
-        let enabled = context.policy.lock().unwrap().effective;
-        let reply = client
-            .request(
-                Operation::CloseAccess {
-                    context: id,
-                    access: access.to_string().parse().expect("canonical UUID"),
-                },
-                &context.seat,
-                enabled,
-                at,
+                "missing service descriptor reply",
             )
-            .await
-            .map_err(control_error)?;
-        if reply.status != Status::Success {
-            return Err(status_error(reply.status, &reply.payload));
-        }
-        if !reply.payload.is_empty() {
-            return Err(Error::new(
-                ErrorKind::CriticalFailure,
-                "unexpected access-close reply",
-            ));
-        }
-        Ok(())
+        })
     }
     fn facts(&self, context: &Context) -> Result<ContextInfo> {
         context.live()?;
@@ -554,6 +505,9 @@ impl Manager {
             .map(|event| event.context)
             .collect();
         for context in state.contexts.values() {
+            if context.policy.lock().unwrap().cleanup_unconfirmed {
+                continue;
+            }
             if !context
                 .lifetime
                 .is_alive()
@@ -665,29 +619,9 @@ fn status_error(status: Status, bytes: &[u8]) -> Error {
         String::from_utf8_lossy(bytes),
     )
 }
-fn uuid_from_payload(bytes: &[u8]) -> Result<ContextId> {
-    if bytes.len() != 16 {
-        return Err(Error::new(
-            ErrorKind::CriticalFailure,
-            "invalid resource UUID reply length",
-        ));
-    }
-    let mut text = String::with_capacity(36);
-    use std::fmt::Write;
-    for (index, byte) in bytes.iter().enumerate() {
-        if [4, 6, 8, 10].contains(&index) {
-            text.push('-');
-        }
-        write!(text, "{byte:02x}").unwrap();
-    }
-    text.parse()
-        .map_err(|_| Error::new(ErrorKind::CriticalFailure, "invalid resource UUID reply"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsFd;
     fn manager() -> Manager {
         Manager::new("/nonexistent/no-autostart".into(), BTreeSet::new(), None).unwrap()
     }
@@ -698,7 +632,7 @@ mod tests {
     fn arbitrary_empty_seats_and_slot_exclusivity() {
         futures_lite::future::block_on(async {
             let manager = manager();
-            let (authority, a) = manager
+            let (_authority, a) = manager
                 .create_context("seat/empty", 0, Master::current())
                 .unwrap();
             let (_other, b) = manager
@@ -717,14 +651,7 @@ mod tests {
             manager.deactivate(a, budget()).await.unwrap();
             manager.activate(b, budget()).await.unwrap();
             assert!(manager.get_context(b).unwrap().effective);
-            manager
-                .remove_authority(authority.as_fd(), budget())
-                .await
-                .unwrap();
-            manager
-                .remove_authority(authority.as_fd(), budget())
-                .await
-                .unwrap();
+            manager.remove(a, budget()).await.unwrap();
             assert_eq!(
                 manager.get_context(a).unwrap_err().kind,
                 ErrorKind::NotFound

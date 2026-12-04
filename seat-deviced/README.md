@@ -42,14 +42,15 @@ The root-protected control socket defaults to `/run/seat-deviced/control.sock`.
 The example manifest belongs in seat-contextd's manifest directory. There is no
 mandatory startup ordering: contextd attaches lazily.
 
-- OpenConnection payload is empty; returns one owned CLOEXEC seatd stream and a
-  fresh UUIDv7. Final application close is sufficient; no hidden endpoint copy.
-- OpenAccess payload is byte `1` plus a big-endian u32 UID, excluding UINT32_MAX.
-  Each immutable access contributes one refcounted direct-ACL UID while enabled.
-- Enable/disable preserve records; disable waits for actual required withdrawal.
+- `OpenService` with an empty payload returns one owned CLOEXEC seatd stream.
+  Final application close is sufficient; no hidden endpoint copy.
+- `OpenService` with byte `1` plus a big-endian u32 UID (excluding UINT32_MAX)
+  returns a lifetime-only FD. Each live FD-backed demand contributes a direct ACL
+  grant for that UID while enabled. Final close ends that demand, not siblings.
+- Enable/disable preserve live instances; disable waits for required withdrawal.
   ACK/EOF and effects progress independently of the serialized policy owner.
-- CloseAccess checks context membership. Context close and control EOF fence and
-  dispose their own resources. A new association cannot skip outstanding cleanup.
+- Context close and control EOF fence and dispose their own resources. A new
+  association cannot skip outstanding cleanup.
 - The application switch-session request returns EOPNOTSUPP. No reverse VT request,
   direct-open/logind fallback or dummy success is provided.
 

@@ -36,22 +36,6 @@ impl Context {
         self.authority
     }
 }
-#[derive(Debug)]
-pub struct SeatConnection {
-    pub id: ContextId,
-    descriptor: OwnedFd,
-}
-impl AsFd for SeatConnection {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.descriptor.as_fd()
-    }
-}
-impl SeatConnection {
-    pub fn into_fd(self) -> OwnedFd {
-        self.descriptor
-    }
-}
-
 /// Caller-driven readiness; buffered messages require dispatch even without fd events.
 #[derive(Clone, Copy, Debug)]
 pub struct PollState {
@@ -161,13 +145,12 @@ impl Client {
             .send_with_reply_and_block(message, remaining(deadline)?)?
             .read_all()
     }
-    pub fn create_context(&self, seat: &str, vt: u32) -> Result<Context, dbus::Error> {
+    pub fn open_context(&self, seat: &str, vt: u32) -> Result<Context, dbus::Error> {
         validate_seat(seat).map_err(|e| ErrorKind::InvalidArgument.error(&e.to_string()))?;
         if vt > 63 {
             return Err(ErrorKind::InvalidArgument.error("invalid VT"));
         }
-        let (authority, id): (dbus::arg::OwnedFd, String) =
-            self.call("CreateContext", (seat, vt))?;
+        let (authority, id): (dbus::arg::OwnedFd, String) = self.call("OpenContext", (seat, vt))?;
         let authority = owned_fd(authority);
         launch::inheritable(authority.as_fd(), false)
             .and_then(|()| validate_root_stream(authority.as_fd()))
@@ -186,66 +169,39 @@ impl Client {
     pub fn move_to_foreground(&self, id: ContextId) -> Result<(), dbus::Error> {
         self.call("MoveToForeground", (id.to_string(),))
     }
-    pub fn remove_context(&self, authority: BorrowedFd<'_>) -> Result<(), dbus::Error> {
-        self.call("RemoveContext", (wire_fd(authority)?,))
+    pub fn close_context_by_id(&self, id: ContextId) -> Result<(), dbus::Error> {
+        self.call("CloseContextById", (id.to_string(),))
     }
-    pub fn remove_context_by_id(&self, id: ContextId) -> Result<(), dbus::Error> {
-        self.call("RemoveContextById", (id.to_string(),))
-    }
-    pub fn open_connection(
+    /// The caller owns the returned endpoint. Its use is defined by the provider.
+    pub fn open_service(
         &self,
         service: &str,
-        authority: BorrowedFd<'_>,
         payload: &[u8],
-    ) -> Result<SeatConnection, dbus::Error> {
+        authority: BorrowedFd<'_>,
+    ) -> Result<OwnedFd, dbus::Error> {
         validate_open(service, payload)?;
-        let (id, descriptor): (String, dbus::arg::OwnedFd) =
-            self.call("OpenConnection", (service, wire_fd(authority)?, payload))?;
+        let (descriptor,): (dbus::arg::OwnedFd,) =
+            self.call("OpenService", (service, payload, wire_fd(authority)?))?;
         let descriptor = owned_fd(descriptor);
         launch::inheritable(descriptor.as_fd(), false)
+            .and_then(|()| validate_root_stream(descriptor.as_fd()))
             .map_err(|e| ErrorKind::NotReady.error(&e.to_string()))?;
-        if service == "seat-deviced" {
-            validate_root_stream(descriptor.as_fd())
-                .map_err(|e| ErrorKind::NotReady.error(&e.to_string()))?;
-        }
-        Ok(SeatConnection {
-            id: parse_id(&id)?,
-            descriptor,
-        })
+        Ok(descriptor)
     }
-    pub fn open_access(
-        &self,
-        service: &str,
-        authority: BorrowedFd<'_>,
-        payload: &[u8],
-    ) -> Result<ContextId, dbus::Error> {
-        validate_open(service, payload)?;
-        let (id,): (String,) = self.call("OpenAccess", (service, wire_fd(authority)?, payload))?;
-        parse_id(&id)
-    }
-    pub fn close_access(
-        &self,
-        service: &str,
-        authority: BorrowedFd<'_>,
-        access: ContextId,
-    ) -> Result<(), dbus::Error> {
-        validate_open(service, &[])?;
-        self.call(
-            "CloseAccess",
-            (service, wire_fd(authority)?, access.to_string()),
-        )
+    pub fn open_seatd(&self, authority: BorrowedFd<'_>) -> Result<OwnedFd, dbus::Error> {
+        self.open_service("seat-deviced", &[], authority)
     }
     pub fn open_acl_access(
         &self,
         authority: BorrowedFd<'_>,
         uid: u32,
-    ) -> Result<ContextId, dbus::Error> {
+    ) -> Result<OwnedFd, dbus::Error> {
         if uid == u32::MAX {
             return Err(ErrorKind::InvalidArgument.error("invalid UID"));
         }
         let mut payload = vec![1];
         payload.extend_from_slice(&uid.to_be_bytes());
-        self.open_access("seat-deviced", authority, &payload)
+        self.open_service("seat-deviced", &payload, authority)
     }
     pub fn get_context(&self, id: ContextId) -> Result<ContextInfo, dbus::Error> {
         let (info,): (ContextInfo,) = self.call("GetContext", (id.to_string(),))?;

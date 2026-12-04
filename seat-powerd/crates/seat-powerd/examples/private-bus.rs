@@ -7,7 +7,7 @@ use dbus::{
     message::MatchRule,
 };
 use seat_control::{Operation as Control, Requester, lifecycle::Association};
-use seat_power::{ACCESS, BUS_NAME, Capability, Client, Event, Mode, Operation};
+use seat_power::{ACCESS, BUS_NAME, Capability, Client, Event, Mode, OBJECT_PATH, Operation};
 use seat_powerd::{
     backlight::Catalog,
     bus::{Bus, State},
@@ -16,6 +16,9 @@ use seat_powerd::{
 };
 use std::{
     cell::RefCell,
+    io::{Read, Write},
+    os::fd::{FromRawFd, OwnedFd},
+    process::{Command as Process, Stdio},
     rc::Rc,
     sync::{
         Arc,
@@ -30,13 +33,22 @@ fn connection(address: &str) -> Connection {
 }
 enum Command {
     CloseContext,
+    Open(
+        Requester,
+        std::sync::mpsc::SyncSender<Result<OwnedFd, seat_control::Status>>,
+    ),
     Burst(std::sync::mpsc::SyncSender<()>),
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("unauthorized") {
         let c = connection(&args[2]);
-        let p = c.with_proxy(BUS_NAME, &args[3], Duration::from_secs(2));
+        // Keep any deliberately inherited lifetime handle open during the
+        // call. It must not authorize this different process.
+        let _transferred = args
+            .get(3)
+            .map(|raw| unsafe { OwnedFd::from_raw_fd(raw.parse().unwrap()) });
+        let p = c.with_proxy(BUS_NAME, OBJECT_PATH, Duration::from_secs(2));
         let result: Result<(String,), _> = p.method_call(ACCESS, "CanSuspend", ());
         assert!(
             result
@@ -45,6 +57,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap()
                 .ends_with("NotAuthorized")
         );
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("opener") {
+        let mut byte = [0];
+        let mut stdin = std::io::stdin();
+        stdin.read_exact(&mut byte)?;
+        let c = connection(&args[2]);
+        let p = c.with_proxy(BUS_NAME, OBJECT_PATH, Duration::from_secs(2));
+        let (yes,): (String,) = p.method_call(ACCESS, "CanSuspend", ())?;
+        assert_eq!(yes, "yes");
+        let (_holder,): (dbus::arg::OwnedFd,) = p.method_call(
+            ACCESS,
+            "Inhibit",
+            ("shutdown", "opener", "liveness", "block"),
+        )?;
+        std::io::stdout().write_all(b"y")?;
+        std::io::stdout().flush()?;
+        stdin.read_exact(&mut byte)?;
         return Ok(());
     }
     if unsafe { libc::geteuid() } != 0 {
@@ -84,31 +114,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .unwrap();
-        let text = std::fs::read_to_string("/proc/self/stat")?;
-        let start = text
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let bytes = core
-            .control(
-                Association(1),
-                Control::OpenAccess {
-                    context,
-                    requester: Requester {
-                        pid: std::process::id(),
-                        start_time: start,
-                    },
-                    payload: vec![],
-                },
-            )
-            .unwrap();
-        let id = uuid::Uuid::from_slice(&bytes).unwrap();
-        let path = format!("/org/SGLogin/SeatPowerd/access/a{}", id.simple());
         let state = Rc::new(RefCell::new(State {
             core,
             backlights: lights,
@@ -118,7 +123,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let result = futures_lite::future::block_on(ex.run(async {
             let work = async {
                 bus.claim().await?;
-                ready.send(path).unwrap();
+                ready.send(()).unwrap();
                 let tick = async {
                     while !done.load(Ordering::Acquire) {
                         {
@@ -128,6 +133,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     s.core
                                         .control(Association(1), Control::CloseContext(context))
                                         .unwrap();
+                                }
+                                Ok(Command::Open(requester, reply)) => {
+                                    let result = s.core.control(
+                                        Association(1),
+                                        Control::OpenService {
+                                            context,
+                                            requester,
+                                            payload: Vec::new(),
+                                        },
+                                    );
+                                    reply.send(result.map(Option::unwrap)).unwrap();
                                 }
                                 Ok(Command::Burst(ack)) => {
                                     for _ in 0..257 {
@@ -160,7 +176,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         exited.store(true, Ordering::Release);
         result
     });
-    let path = started.recv_timeout(Duration::from_secs(3))?;
+    started.recv_timeout(Duration::from_secs(3))?;
+    let open = |pid| {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let start_time = text
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (reply, received) = std::sync::mpsc::sync_channel(1);
+        requests
+            .send(Command::Open(Requester { pid, start_time }, reply))
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(2)).unwrap()
+    };
+    let c = connection(&address);
+    let p = c.with_proxy(BUS_NAME, OBJECT_PATH, Duration::from_secs(2));
+    let capability = || p.method_call::<(String,), _, _, _>(ACCESS, "CanSuspend", ());
+    assert!(capability().is_err());
+    let fd = open(std::process::id()).unwrap();
+    assert_eq!(
+        open(std::process::id()).unwrap_err(),
+        seat_control::Status::Busy
+    );
     let mut root = Client::for_address(&address, Mode::Root, Duration::from_secs(2))?;
     let mut observer = Client::for_address(&address, Mode::Observer, Duration::from_secs(2))?;
     assert_eq!(observer.capability(Operation::Suspend)?, Capability::Yes);
@@ -174,17 +216,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(block);
     assert_eq!(observer.snapshot()?.block_inhibited, "sleep");
     drop(duplicate);
-    // Same UID/root is not enough to borrow another process's normal access.
+    // Same UID/root and a transferred FD are not enough to borrow another
+    // process's grant. Inherit just a duplicate for this isolated fixture.
+    use std::os::fd::AsRawFd;
+    let duplicate = fd.try_clone()?;
+    assert_eq!(
+        unsafe { libc::fcntl(duplicate.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
     assert!(
-        std::process::Command::new(std::env::current_exe()?)
-            .args(["unauthorized", &address, &path])
+        Process::new(std::env::current_exe()?)
+            .args(["unauthorized", &address, &duplicate.as_raw_fd().to_string()])
             .status()?
             .success()
     );
-    let c = connection(&address);
-    let p = c.with_proxy(BUS_NAME, &path, Duration::from_secs(2));
-    let (yes,): (String,) = p.method_call(ACCESS, "CanSuspend", ())?;
-    assert_eq!(yes, "yes");
+    let (block,): (dbus::arg::OwnedFd,) = p.method_call(
+        ACCESS,
+        "Inhibit",
+        ("shutdown", "fixture", "lifetime", "block"),
+    )?;
+    drop(fd);
+    assert_eq!(capability()?.0, "yes");
+    drop(duplicate);
+    assert!(capability().is_err());
+    let _fd = open(std::process::id()).unwrap();
+    assert!(root.list_inhibitors()?.is_empty());
+    drop(block);
+    // Another process can hold the lifetime FD, but cannot keep a dead opener's
+    // grant (or its inhibitor) alive.
+    let mut opener = Process::new(std::env::current_exe()?)
+        .args(["opener", &address])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let _retained = open(opener.id()).unwrap();
+    opener.stdin.as_mut().unwrap().write_all(b"x")?;
+    opener.stdout.as_mut().unwrap().read_exact(&mut [0])?;
+    assert!(
+        root.list_inhibitors()?
+            .iter()
+            .any(|record| record.1 == "opener")
+    );
+    opener.kill()?;
+    opener.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !root.list_inhibitors()?.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "dead opener's inhibitor survived"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let (holder,): (dbus::arg::OwnedFd,) = p.method_call(
         ACCESS,
         "Inhibit",

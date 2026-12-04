@@ -268,16 +268,13 @@ async fn dispatch(
     }
     let root = matches!(
         member.as_str(),
-        "CreateContext"
+        "OpenContext"
             | "ActivateContext"
             | "DeactivateContext"
             | "MoveToForeground"
-            | "RemoveContextById"
+            | "CloseContextById"
     );
-    let needs_process = matches!(
-        member.as_str(),
-        "CreateContext" | "OpenConnection" | "OpenAccess"
-    );
+    let needs_process = matches!(member.as_str(), "OpenContext" | "OpenService");
     let credential = if root || needs_process {
         Some(credentials(message, connection).await?)
     } else {
@@ -305,14 +302,14 @@ async fn dispatch(
         });
     }
     match member.as_str() {
-        "CreateContext" => {
+        "OpenContext" => {
             let (seat, vt): (String, u32) = arguments(message)?;
             let (authority, id) = manager.create_context(&seat, vt, requester.unwrap())?;
             Ok(message
                 .method_return()
                 .append2(wire_fd(authority), id.to_string()))
         }
-        "ActivateContext" | "DeactivateContext" | "MoveToForeground" | "RemoveContextById" => {
+        "ActivateContext" | "DeactivateContext" | "MoveToForeground" | "CloseContextById" => {
             let (text,): (String,) = arguments(message)?;
             let id = id(&text)?;
             match member.as_str() {
@@ -323,15 +320,8 @@ async fn dispatch(
             }
             Ok(message.method_return())
         }
-        "RemoveContext" => {
-            let (authority,): (dbus::arg::OwnedFd,) = arguments(message)?;
-            manager
-                .remove_authority(owned_fd(authority).as_fd(), at)
-                .await?;
-            Ok(message.method_return())
-        }
-        "OpenConnection" | "OpenAccess" => {
-            let (service, authority, payload): (String, dbus::arg::OwnedFd, Vec<u8>) =
+        "OpenService" => {
+            let (service, payload, authority): (String, Vec<u8>, dbus::arg::OwnedFd) =
                 arguments(message)?;
             let requester = requester.unwrap();
             let fingerprint = Requester {
@@ -341,31 +331,16 @@ async fn dispatch(
             if !requester.is_alive().map_err(unauthorized)? {
                 return Err(unauthorized("requester exited before admission"));
             }
-            let (id, descriptor) = manager
-                .open(
+            let descriptor = manager
+                .open_service(
                     &service,
                     owned_fd(authority).as_fd(),
                     fingerprint,
                     payload,
-                    member == "OpenConnection",
                     at,
                 )
                 .await?;
-            if let Some(descriptor) = descriptor {
-                Ok(message
-                    .method_return()
-                    .append2(id.to_string(), wire_fd(descriptor)))
-            } else {
-                Ok(message.method_return().append1(id.to_string()))
-            }
-        }
-        "CloseAccess" => {
-            let (service, authority, access): (String, dbus::arg::OwnedFd, String) =
-                arguments(message)?;
-            manager
-                .close_access(&service, owned_fd(authority).as_fd(), id(&access)?, at)
-                .await?;
-            Ok(message.method_return())
+            Ok(message.method_return().append1(wire_fd(descriptor)))
         }
         "GetContext" => {
             let (text,): (String,) = arguments(message)?;
@@ -407,11 +382,11 @@ mod tests {
     use super::*;
     #[test]
     fn method_arguments_are_exact() {
-        let call = Message::new_method_call(BUS_NAME, OBJECT_PATH, INTERFACE_NAME, "CreateContext")
-            .unwrap();
+        let call =
+            Message::new_method_call(BUS_NAME, OBJECT_PATH, INTERFACE_NAME, "OpenContext").unwrap();
         assert!(arguments::<(String, u32)>(&call.append2("seat", 0u32)).is_ok());
-        let call = Message::new_method_call(BUS_NAME, OBJECT_PATH, INTERFACE_NAME, "CreateContext")
-            .unwrap();
+        let call =
+            Message::new_method_call(BUS_NAME, OBJECT_PATH, INTERFACE_NAME, "OpenContext").unwrap();
         assert!(arguments::<(String, u32)>(&call.append3("seat", 0u32, 1u32)).is_err());
     }
 }

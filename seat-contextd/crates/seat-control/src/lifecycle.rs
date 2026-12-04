@@ -4,12 +4,60 @@
 use crate::{MAX_CONTEXTS, Status, validate_id, validate_seat};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use uuid::Uuid;
+
+/// Provider endpoint of an FD-only service. It has no application protocol;
+/// final peer close, write shutdown, or unexpected bytes end the grant.
+pub struct ServiceLifetime(UnixStream);
+impl ServiceLifetime {
+    pub fn pair() -> io::Result<(Self, OwnedFd)> {
+        let (provider, client) = UnixStream::pair()?;
+        Ok((Self(provider), client.into()))
+    }
+    pub fn is_alive(&self) -> bool {
+        let mut byte = 0u8;
+        loop {
+            // PEEK without a control buffer never installs user-sent rights.
+            let n = unsafe {
+                libc::recv(
+                    self.0.as_raw_fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n >= 0 {
+                return false;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return true,
+                _ => return false,
+            }
+        }
+    }
+    pub fn close(&self) {
+        // Local revocation must also reach clients when workers temporarily
+        // share the provider endpoint for liveness checks.
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+impl AsFd for ServiceLifetime {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 /// Internal socket-association identity, never a client credential or wire field.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -199,6 +247,21 @@ impl Contexts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lifetime_has_no_hidden_client_copy_or_application_protocol() {
+        use std::io::Write;
+        let (lifetime, client) = ServiceLifetime::pair().unwrap();
+        let duplicate = client.try_clone().unwrap();
+        drop(client);
+        assert!(lifetime.is_alive());
+        drop(duplicate);
+        assert!(!lifetime.is_alive());
+        let (lifetime, client) = ServiceLifetime::pair().unwrap();
+        UnixStream::from(client)
+            .write_all(b"not a protocol")
+            .unwrap();
+        assert!(!lifetime.is_alive());
+    }
     #[test]
     fn registry_does_not_select_a_single_enabled_context() {
         let mut contexts = Contexts::new(2).unwrap();

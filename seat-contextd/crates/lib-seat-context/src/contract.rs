@@ -172,9 +172,10 @@ mod tests {
             .append1(facts.clone());
         assert_eq!(msg.read1::<ContextInfo>().unwrap(), facts);
         assert!(!INTROSPECTION.contains("AddAclGrant"));
-        assert!(!INTROSPECTION.contains("connection_handles"));
+        assert!(!INTROSPECTION.contains("connection_id"));
         assert!(INTROSPECTION.contains("name=\"seats_and_has_vt\" type=\"a(sb)\""));
-        assert_eq!(INTROSPECTION.matches("<method name=").count(), 14);
+        assert!(INTROSPECTION.contains("name=\"service_fd\" type=\"h\" direction=\"out\""));
+        assert_eq!(INTROSPECTION.matches("<method name=").count(), 11);
     }
     #[test]
     fn prefix_validation_does_not_assume_hardware_or_filesystem_names() {

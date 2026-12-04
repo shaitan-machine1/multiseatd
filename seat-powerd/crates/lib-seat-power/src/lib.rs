@@ -22,10 +22,16 @@ pub type Result<T> = std::result::Result<T, dbus::Error>;
 pub fn error(name: &str, text: &str) -> dbus::Error {
     dbus::Error::new_custom(format!("org.SGLogin.SeatPowerd.Error.{name}"), text)
 }
-// Once OpenAccess has begun, even an owner-loss error may come from its
+// Once OpenService has begun, even an owner-loss error may come from its
 // post-response owner verification. Do not expose it as an absence-before-open
 // retry hint: the resource may already have been created.
 fn access_creation_error(cause: dbus::Error) -> dbus::Error {
+    if cause.name() == Some(seat_context::ErrorKind::Busy.name()) {
+        return error(
+            "Busy",
+            "a live power grant already exists or admission is busy",
+        );
+    }
     error(
         "NotReady",
         &format!("normal access acquisition failed: {cause}"),
@@ -118,10 +124,6 @@ impl Button {
         }
     }
 }
-pub fn access_path(id: seat_context::ContextId) -> String {
-    format!("{OBJECT_PATH}/access/a{}", id.to_string().replace('-', ""))
-}
-
 pub struct Client {
     connection: Connection,
     owner: String,
@@ -131,8 +133,7 @@ pub struct Client {
     creator: u32,
     mode: Mode,
     address: Option<String>,
-    context: Option<seat_context::Client>,
-    access: Option<seat_context::ContextId>,
+    service: Option<OwnedFd>,
 }
 impl Client {
     pub fn system() -> Result<Self> {
@@ -180,7 +181,7 @@ impl Client {
         ] {
             bus_call::<_, ()>(&connection, timeout, "AddMatch", (rule,))?;
         }
-        let (context, access, path, interface) = if mode == Mode::Normal {
+        let (service, path, interface) = if mode == Mode::Normal {
             let authority = seat_context::authority_from_environment()
                 .map_err(|e| error("NotAuthorized", &e.to_string()))?;
             let context = if let Some(address) = address {
@@ -188,15 +189,14 @@ impl Client {
             } else {
                 seat_context::Client::system_with_timeout(timeout)?
             };
-            let access = context
-                .open_access("seat-powerd", authority.as_fd(), &[])
+            let service = context
+                .open_service("seat-powerd", &[], authority.as_fd())
                 .map_err(access_creation_error)?;
-            let path = access_path(access);
-            (Some(context), Some(access), path, ACCESS)
+            (Some(service), OBJECT_PATH.into(), ACCESS)
         } else if mode == Mode::Root {
-            (None, None, SYSTEM_PATH.into(), SYSTEM)
+            (None, SYSTEM_PATH.into(), SYSTEM)
         } else {
-            (None, None, OBJECT_PATH.into(), OBSERVER)
+            (None, OBJECT_PATH.into(), OBSERVER)
         };
         Ok(Self {
             connection,
@@ -207,8 +207,7 @@ impl Client {
             creator: std::process::id(),
             mode,
             address: address.map(str::to_owned),
-            context,
-            access,
+            service,
         })
     }
     fn affine(&self) -> Result<()> {
@@ -240,10 +239,19 @@ impl Client {
             .read_all()
     }
     fn call<A: AppendAll, R: ReadAll>(&self, method: &str, args: A) -> Result<R> {
+        if self.mode == Mode::Normal && self.service.is_none() {
+            return Err(error(
+                "NotReady",
+                "power grant not held; explicitly reconnect",
+            ));
+        }
         self.call_at(&self.path, self.interface, method, args)
     }
     pub fn reconnect(&mut self) -> Result<()> {
         self.affine()?;
+        // Normal access permits one grant per exact process. Release our old
+        // grant before acquisition, even when reconnecting to the same owner.
+        drop(self.service.take());
         let replacement = Self::connect(self.address.as_deref(), self.mode, self.timeout)?;
         *self = replacement;
         Ok(())
@@ -408,18 +416,6 @@ impl Client {
             }
         }
         Ok(events)
-    }
-}
-impl Drop for Client {
-    fn drop(&mut self) {
-        if self.creator != std::process::id() {
-            return;
-        }
-        if let (Some(context), Some(access)) = (&self.context, self.access)
-            && let Ok(authority) = seat_context::authority_from_environment()
-        {
-            let _ = context.close_access("seat-powerd", authority.as_fd(), access);
-        }
     }
 }
 fn bus_call<A: AppendAll, R: ReadAll>(

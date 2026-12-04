@@ -42,9 +42,9 @@ pub extern "C" fn seat_context_open_seatd() -> i32 {
             .map_err(|e| (e.to_string(), e.raw_os_error().unwrap_or(libc::EACCES)))?;
         let client = Client::system().map_err(|e| (e.to_string(), remote_errno(&e)))?;
         let connection = client
-            .open_connection("seat-deviced", authority.as_fd(), &[])
+            .open_seatd(authority.as_fd())
             .map_err(|e| (e.to_string(), remote_errno(&e)))?;
-        Ok::<_, (String, i32)>(connection.into_fd().into_raw_fd())
+        Ok::<_, (String, i32)>(connection.into_raw_fd())
     })) {
         Ok(Ok(fd)) => fd,
         Ok(Err((text, errno))) => failed(text, errno),

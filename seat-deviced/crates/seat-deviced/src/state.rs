@@ -11,13 +11,16 @@ use dev_broker::{
 };
 use seat_control::{
     MAX_CONTEXTS, MAX_RESOURCES, Operation, Status,
-    lifecycle::{Association, Contexts, Lease},
+    lifecycle::{Association, Contexts, Lease, ServiceLifetime},
 };
 use server_execution::{Effects, oneshot};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,15 +31,11 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct Outcome {
-    pub payload: Vec<u8>,
     pub fd: Option<OwnedFd>,
 }
 impl Outcome {
     fn empty() -> Self {
-        Self {
-            payload: vec![],
-            fd: None,
-        }
+        Self { fd: None }
     }
 }
 #[derive(Debug)]
@@ -71,6 +70,10 @@ pub enum Event {
         reply: oneshot::Sender<Result<Outcome, Failure>>,
     },
     Disconnect(Association),
+    AclEnded {
+        context: Uuid,
+        key: Uuid,
+    },
     Broker(String, BrokerEvent),
     Dirty,
     Stop,
@@ -82,7 +85,17 @@ struct Context {
     enabled: bool,
     permit: Option<Permit>,
     connections: BTreeMap<ConnectionKey, RegisteredConnection>,
-    accesses: BTreeMap<Uuid, u32>,
+    accesses: BTreeMap<Uuid, AclAccess>,
+}
+struct AclAccess {
+    uid: u32,
+    lifetime: Arc<ServiceLifetime>,
+    _watch: async_executor::Task<()>,
+}
+impl Drop for AclAccess {
+    fn drop(&mut self) {
+        self.lifetime.close();
+    }
 }
 impl Context {
     fn permission(&self, discovery: Arc<AtomicBool>) -> Permit {
@@ -105,7 +118,6 @@ pub struct State {
     seats: BTreeMap<String, Seat>,
     owners: BTreeMap<ConnectionKey, Uuid>,
     closed: VecDeque<(Association, Uuid)>,
-    closed_accesses: VecDeque<(Uuid, Uuid)>,
     catalog: Catalog,
     discovery: Discovery,
     effects: Arc<Effects>,
@@ -126,7 +138,6 @@ impl State {
             seats: BTreeMap::new(),
             owners: BTreeMap::new(),
             closed: VecDeque::new(),
-            closed_accesses: VecDeque::new(),
             catalog: Catalog::default(),
             discovery,
             effects,
@@ -170,6 +181,11 @@ impl State {
                     .disconnect(association)
                     .await
                     .map_err(|error| io::Error::other(error.detail)),
+                Event::AclEnded { context, key } => {
+                    server_execution::timeout(Duration::from_secs(6), self.acl_ended(context, key))
+                        .await
+                        .and_then(|result| result)
+                }
                 Event::Broker(seat, event) => self.broker_event(&seat, event).await,
                 Event::Dirty => self.rescan().await,
                 Event::Stop => break,
@@ -209,6 +225,9 @@ impl State {
             }
             for connection in context.connections.values() {
                 connection.close.signal();
+            }
+            for access in context.accesses.values() {
+                access.lifetime.close();
             }
         }
         for seat in self.seats.values() {
@@ -288,8 +307,7 @@ impl State {
             && matches!(
                 &operation,
                 Operation::OpenContext { .. }
-                    | Operation::OpenConnection { .. }
-                    | Operation::OpenAccess { .. }
+                    | Operation::OpenService { .. }
                     | Operation::EnableContext(_)
             )
         {
@@ -328,94 +346,19 @@ impl State {
                 self.rescan().await?;
                 Ok(Outcome::empty())
             }
-            Operation::OpenConnection {
+            Operation::OpenService {
                 context, payload, ..
             } => {
-                if !payload.is_empty() {
-                    return Err(Status::InvalidArgument.into());
-                }
                 let record = self.context(association, context)?;
-                if record.connections.len() + record.accesses.len() >= MAX_RESOURCES
-                    || self.owners.len() >= 4096
-                {
+                if record.connections.len() + record.accesses.len() >= MAX_RESOURCES {
                     return Err(Status::LimitExceeded.into());
                 }
-                let seat = record.lease.seat.clone();
-                let permission = record.permit.clone();
-                let (server, endpoint) = UnixStream::pair()?;
-                let registered = self.seats[&seat]
-                    .broker
-                    .add_connection(server.into(), permission)
-                    .await?;
-                self.owners.insert(registered.key, context);
-                self.records
-                    .get_mut(&context)
-                    .unwrap()
-                    .connections
-                    .insert(registered.key, registered);
-                let id = Uuid::now_v7();
-                // No client-end duplicate is retained here or in the registry.
-                Ok(Outcome {
-                    payload: id.as_bytes().to_vec(),
-                    fd: Some(endpoint.into()),
-                })
-            }
-            Operation::OpenAccess {
-                context, payload, ..
-            } => {
-                let uid = decode_uid(&payload)?;
-                let record = self.context(association, context)?;
-                if record.connections.len() + record.accesses.len() >= MAX_RESOURCES
-                    || self
-                        .records
-                        .values()
-                        .map(|record| record.accesses.len())
-                        .sum::<usize>()
-                        >= 8192
-                {
-                    return Err(Status::LimitExceeded.into());
-                }
-                let seat = record.lease.seat.clone();
-                let id = Uuid::now_v7();
-                self.records
-                    .get_mut(&context)
-                    .unwrap()
-                    .accesses
-                    .insert(id, uid);
-                self.reconcile_acls(&seat).await?;
-                Ok(Outcome {
-                    payload: id.as_bytes().to_vec(),
-                    fd: None,
-                })
-            }
-            Operation::CloseAccess { context, access } => {
-                let record = self.context(association, context)?;
-                let seat = record.lease.seat.clone();
-                if !record.accesses.contains_key(&access) {
-                    if self.closed_accesses.contains(&(context, access)) {
-                        return Ok(Outcome::empty());
-                    }
-                    if self
-                        .records
-                        .values()
-                        .any(|record| record.accesses.contains_key(&access))
-                        || self.closed_accesses.iter().any(|(_, id)| *id == access)
-                    {
-                        return Err(Status::NotAuthorized.into());
-                    }
-                    return Err(Status::NotFound.into());
-                }
-                self.records
-                    .get_mut(&context)
-                    .unwrap()
-                    .accesses
-                    .remove(&access);
-                self.reconcile_acls(&seat).await?;
-                self.closed_accesses.push_back((context, access));
-                if self.closed_accesses.len() > 4096 {
-                    self.closed_accesses.pop_front();
-                }
-                Ok(Outcome::empty())
+                let fd = if payload.is_empty() {
+                    self.open_stream(context).await?
+                } else {
+                    self.open_acl(context, decode_uid(&payload)?).await?
+                };
+                Ok(Outcome { fd: Some(fd) })
             }
             Operation::DisableContext(context) => {
                 self.context(association, context)?;
@@ -466,9 +409,74 @@ impl State {
             }
         }
     }
+    async fn open_stream(&mut self, context: Uuid) -> Result<OwnedFd, Failure> {
+        if self.owners.len() >= 4096 {
+            return Err(Status::LimitExceeded.into());
+        }
+        let record = &self.records[&context];
+        let seat = record.lease.seat.clone();
+        let permission = record.permit.clone();
+        let (server, client) = UnixStream::pair()?;
+        let registered = self.seats[&seat]
+            .broker
+            .add_connection(server.into(), permission)
+            .await?;
+        self.owners.insert(registered.key, context);
+        self.records
+            .get_mut(&context)
+            .unwrap()
+            .connections
+            .insert(registered.key, registered);
+        Ok(client.into())
+    }
+    async fn open_acl(&mut self, context: Uuid, uid: u32) -> Result<OwnedFd, Failure> {
+        if self
+            .records
+            .values()
+            .map(|record| record.accesses.len())
+            .sum::<usize>()
+            >= 8192
+        {
+            return Err(Status::LimitExceeded.into());
+        }
+        let seat = self.records[&context].lease.seat.clone();
+        let (lifetime, client) = ServiceLifetime::pair()?;
+        let key = Uuid::now_v7();
+        let lifetime = Arc::new(lifetime);
+        let ready = async_io::Async::new(lifetime.as_fd().try_clone_to_owned()?)?;
+        let events = self.events.clone();
+        let peer = lifetime.clone();
+        let watch = self.executor.spawn(async move {
+            while peer.is_alive() {
+                if ready.readable().await.is_err() {
+                    break;
+                }
+            }
+            peer.close();
+            let _ = events.send(Event::AclEnded { context, key }).await;
+        });
+        self.records.get_mut(&context).unwrap().accesses.insert(
+            key,
+            AclAccess {
+                uid,
+                lifetime,
+                _watch: watch,
+            },
+        );
+        self.reconcile_acls(&seat).await?;
+        Ok(client)
+    }
+    async fn acl_ended(&mut self, context: Uuid, key: Uuid) -> io::Result<()> {
+        if let Some(record) = self.records.get_mut(&context)
+            && record.accesses.remove(&key).is_some()
+        {
+            let seat = record.lease.seat.clone();
+            self.reconcile_acls(&seat).await?;
+        }
+        Ok(())
+    }
     fn demands(&mut self, seat: &str) -> io::Result<()> {
-        let mut desired = BTreeSet::new();
-        let mut lifetimes = Vec::new();
+        let mut lifetimes = BTreeMap::<u32, Vec<_>>::new();
         let discovery = self.discovery.lifetime();
         for context in self.records.values().filter(|context| {
             discovery.load(Ordering::Acquire)
@@ -477,11 +485,15 @@ impl State {
                 && context.lease.is_alive()
                 && context.alive.load(Ordering::Acquire)
         }) {
-            if !context.accesses.is_empty() {
-                desired.extend(context.accesses.values().copied());
-                lifetimes.push((context.lease.clone(), context.alive.clone()));
+            for access in context.accesses.values().filter(|a| a.lifetime.is_alive()) {
+                lifetimes.entry(access.uid).or_default().push((
+                    context.lease.clone(),
+                    context.alive.clone(),
+                    access.lifetime.clone(),
+                ));
             }
         }
+        let desired: BTreeSet<_> = lifetimes.keys().copied().collect();
         let acl = &mut self.seats.get_mut(seat).unwrap().acl;
         let obsolete: Vec<_> = acl.desired_users().difference(&desired).copied().collect();
         for uid in obsolete {
@@ -492,9 +504,11 @@ impl State {
         }
         acl.set_lifetime(move || {
             discovery.load(Ordering::Acquire)
-                && lifetimes
-                    .iter()
-                    .all(|(lease, alive)| lease.is_alive() && alive.load(Ordering::Acquire))
+                && lifetimes.values().all(|demand| {
+                    demand.iter().any(|(lease, alive, peer)| {
+                        lease.is_alive() && alive.load(Ordering::Acquire) && peer.is_alive()
+                    })
+                })
         });
         Ok(())
     }

@@ -1,11 +1,10 @@
 //! Context capabilities: socket identity, anchor lifetime and invalidation.
 //!
 //! This owns no devices or activation policy. The controller must remove each
-//! invalidated context and retain its resource cleanup independently. In
-//! particular, evicting a retry tombstone must never discard resource handles.
+//! invalidated context and track its resource cleanup independently.
 
 use seat_context::ContextId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -20,7 +19,7 @@ pub enum AuthorityError {
     AccessDenied,
     #[error("context authority limit reached")]
     LimitExceeded,
-    #[error("authority limits must be nonzero")]
+    #[error("authority limit must be nonzero")]
     InvalidLimits,
     #[error("authority socket operation failed: {0}")]
     System(#[from] io::Error),
@@ -103,19 +102,16 @@ pub struct Invalidation {
 }
 
 /// Bounded daemon-lifetime authority index. IDs are generated internally, never
-/// rebound by a caller. Retry cookies authorize removal only, not other work.
+/// rebound by a caller.
 pub struct Authorities {
     live: HashMap<Cookie, LiveAuthority>,
     contexts: HashMap<ContextId, Cookie>,
-    retired: HashMap<Cookie, ContextId>,
-    retired_order: VecDeque<Cookie>,
     live_limit: usize,
-    retired_limit: usize,
 }
 
 impl Authorities {
-    pub fn new(live_limit: usize, retired_limit: usize) -> Result<Self, AuthorityError> {
-        if live_limit == 0 || retired_limit == 0 {
+    pub fn new(live_limit: usize) -> Result<Self, AuthorityError> {
+        if live_limit == 0 {
             return Err(AuthorityError::InvalidLimits);
         }
         // Probe required kernel support during initialization, before bus
@@ -125,10 +121,7 @@ impl Authorities {
         Ok(Self {
             live: HashMap::new(),
             contexts: HashMap::new(),
-            retired: HashMap::new(),
-            retired_order: VecDeque::new(),
             live_limit,
-            retired_limit,
         })
     }
 
@@ -139,14 +132,14 @@ impl Authorities {
             return Err(AuthorityError::LimitExceeded);
         }
         let context = ContextId::generate();
-        if self.contexts.contains_key(&context) || self.retired.values().any(|id| *id == context) {
+        if self.contexts.contains_key(&context) {
             return Err(io::Error::other("generated a duplicate context ID").into());
         }
         // std creates both endpoints atomically with SOCK_CLOEXEC on Linux.
         let (anchor, endpoint) = UnixStream::pair()?;
         anchor.set_nonblocking(true)?;
         let cookie = identity(endpoint.as_fd())?;
-        if self.live.contains_key(&cookie) || self.retired.contains_key(&cookie) {
+        if self.live.contains_key(&cookie) {
             return Err(io::Error::other("kernel reused a registered socket cookie").into());
         }
         self.live.insert(
@@ -204,17 +197,6 @@ impl Authorities {
         Ok(entry.context)
     }
 
-    /// A removed authority can only repeat removal while its bounded tombstone
-    /// remains. This never authorizes activation, grants or new connections.
-    pub fn resolve_removal(&self, endpoint: BorrowedFd<'_>) -> Result<ContextId, AuthorityError> {
-        let cookie = identity(endpoint)?;
-        self.live
-            .get(&cookie)
-            .map(|entry| entry.context)
-            .or_else(|| self.retired.get(&cookie).copied())
-            .ok_or(AuthorityError::AccessDenied)
-    }
-
     /// Invalidate all copies before scheduling any asynchronous resource cleanup.
     /// Repeated invalidation is harmless; it never recreates an authority.
     pub fn invalidate(&mut self, context: ContextId) -> bool {
@@ -226,15 +208,6 @@ impl Authorities {
         if let Some(entry) = self.live.remove(&cookie) {
             entry.registration.invalidate();
         }
-        if self.retired.len() == self.retired_limit {
-            let oldest = self
-                .retired_order
-                .pop_front()
-                .expect("retired index is paired");
-            self.retired.remove(&oldest);
-        }
-        self.retired.insert(cookie, context);
-        self.retired_order.push_back(cookie);
         true
     }
 
@@ -263,7 +236,7 @@ impl Authorities {
     }
 
     /// Revoke admission on shutdown; the returned IDs still require controller
-    /// cleanup even if no endpoint is open or a retry tombstone is evicted.
+    /// cleanup even if no endpoint is open.
     pub fn invalidate_all(&mut self) -> Vec<ContextId> {
         let mut contexts: Vec<_> = self.contexts.keys().copied().collect();
         contexts.sort_unstable();
@@ -293,10 +266,6 @@ impl Authorities {
 
     pub fn live_count(&self) -> usize {
         self.live.len()
-    }
-
-    pub fn retired_count(&self) -> usize {
-        self.retired.len()
     }
 }
 
@@ -386,7 +355,7 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     fn authorities() -> Authorities {
-        Authorities::new(4, 2).unwrap()
+        Authorities::new(4).unwrap()
     }
 
     fn denied(result: Result<ContextId, AuthorityError>) {
@@ -481,24 +450,19 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_is_irreversible_but_bounded_removal_retries_are_authorized() {
+    fn invalidation_is_irreversible_for_all_copies() {
         let mut registry = authorities();
         let old = registry.issue().unwrap();
         let duplicate = old.endpoint.try_clone().unwrap();
         assert!(registry.invalidate(old.context));
         assert!(!registry.invalidate(old.context));
         denied(registry.resolve(old.endpoint.as_fd()));
-        assert_eq!(
-            registry.resolve_removal(duplicate.as_fd()).unwrap(),
-            old.context
-        );
+        denied(registry.resolve(duplicate.as_fd()));
         for _ in 0..2 {
             let next = registry.issue().unwrap();
             assert_ne!(next.context, old.context);
             assert!(registry.invalidate(next.context));
         }
-        assert_eq!(registry.retired_count(), 2);
-        denied(registry.resolve_removal(old.endpoint.as_fd()));
         denied(registry.resolve(duplicate.as_fd()));
         assert_eq!(registry.live_count(), 0);
     }
@@ -515,10 +479,6 @@ mod tests {
         .unwrap();
         denied(registry.resolve(issued.endpoint.as_fd()));
         denied(registry.resolve(duplicate.as_fd()));
-        assert_eq!(
-            registry.resolve_removal(duplicate.as_fd()).unwrap(),
-            issued.context
-        );
         assert_eq!(registry.retire_ready().unwrap().len(), 1);
         assert_eq!(registry.live_count(), 0);
     }
@@ -574,7 +534,6 @@ mod tests {
         let new = current.issue().unwrap();
         assert_ne!(new.context, old.context);
         denied(current.resolve(old.endpoint.as_fd()));
-        denied(current.resolve_removal(old.endpoint.as_fd()));
         assert_eq!(current.resolve(new.endpoint.as_fd()).unwrap(), new.context);
     }
 
@@ -594,14 +553,10 @@ mod tests {
     #[test]
     fn bounds_publication_failure_and_daemon_shutdown_do_not_leak_authorities() {
         assert!(matches!(
-            Authorities::new(0, 1),
+            Authorities::new(0),
             Err(AuthorityError::InvalidLimits)
         ));
-        assert!(matches!(
-            Authorities::new(1, 0),
-            Err(AuthorityError::InvalidLimits)
-        ));
-        let mut registry = Authorities::new(1, 1).unwrap();
+        let mut registry = Authorities::new(1).unwrap();
         let unpublished = registry.issue().unwrap();
         assert!(matches!(
             registry.issue(),
@@ -614,7 +569,6 @@ mod tests {
         assert_eq!(registry.invalidate_all(), vec![issued.context]);
         assert!(registry.invalidate_all().is_empty());
         denied(registry.resolve(duplicate.as_fd()));
-        assert_eq!(registry.retired_count(), 1);
         let mut endpoint = UnixStream::from(issued.endpoint);
         endpoint.shutdown(Shutdown::Write).unwrap();
         assert_eq!(endpoint.read(&mut [0]).unwrap(), 0);

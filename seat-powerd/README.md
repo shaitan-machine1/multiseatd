@@ -42,12 +42,14 @@ to the Rust SDK. Public observation uses `org.SGLogin.SeatPowerd.Observer` at
 `ActionStarting(s)`, `ActionStopped(s)`, and `ButtonPressed(s)` signals require
 no authority FD. Can* reports backend support, not current blockers.
 
-Ordinary effect/inhibitor clients register their own exact process through
-seat-contextd and use `org.SGLogin.SeatPowerd.Access` at their returned access
-path. Context IDs/path names are not credentials. Every call authenticates its
-unique sender with a bus ProcessFD and checks exact PID/start time/liveness.
-Disabled contexts retain power authorization; access/context/process loss
-releases their local resources but does not cancel accepted machine operations.
+Ordinary effect/inhibitor clients open `seat-powerd` through seat-contextd
+and hold the returned lifetime-only FD. Subsequent calls use
+`org.SGLogin.SeatPowerd.Access` at `/org/SGLogin/SeatPowerd`; they pass no FD
+or access ID. Every call authenticates its unique sender with a bus ProcessFD
+and checks exact PID/start time and grant liveness. Each process can have one
+live grant; a second open is Busy. Disabled contexts retain authorization.
+Final service FD close, opener death, context closure or manager connection
+loss removes its inhibitors, but does not cancel accepted machine operations.
 
 UID0 uses `org.SGLogin.SeatPowerd.System` at `/org/SGLogin/SeatPowerd/System`
 without a context. `PowerOffWithFlags(16)` bypasses shutdown blocks, not delays;
@@ -62,6 +64,7 @@ including messages buffered by synchronous calls (not just socket readability).
 Construction subscribes before registration/query; inspect the initial snapshot.
 Trusted services retain their CLOEXEC authority FD/environment; temporary library
 duplicates do not consume it. Reconnect explicitly after owner/control loss.
+Reconnect releases that SDK handle's previous grant before acquiring another.
 
 ## Preparation and policy
 
