@@ -6,7 +6,6 @@ use nix::sys::{
 };
 use seat_contextd::{
     bus::Bus,
-    instance::InstanceLock,
     manager::{EFFECT_LIMIT, Manager},
 };
 use std::{
@@ -26,15 +25,13 @@ mod readiness;
 struct Args {
     #[arg(long, default_value = "/etc/seat-contextd/manifest")]
     manifest_directory: PathBuf,
-    #[arg(long, default_value = "/run/seat-contextd.lock")]
-    lock_file: PathBuf,
     /// Explicit caller-selected private test bus. No ambient address override.
     #[arg(long)]
     bus_address: Option<String>,
     /// Claim only explicitly selected, disjoint native VTs; never claim recovery gettys.
     #[arg(long, value_delimiter = ',')]
     vts: Vec<u32>,
-    /// Notify this inherited supervisor pipe after startup and manifest socket checks.
+    /// Notify this inherited supervisor pipe once VT authority and the bus API are ready.
     #[arg(long)]
     ready_fd: Option<RawFd>,
 }
@@ -52,7 +49,6 @@ fn run(args: Args) -> io::Result<()> {
         ));
     }
     let mut ready = args.ready_fd.map(readiness::take_pipe).transpose()?;
-    let _instance = InstanceLock::acquire(&args.lock_file)?;
     // Block before async/native worker creation. No allocating privileged fork callback.
     let _vt_signals = linux_vt::SignalMask::block()?;
     let mut mask = SigSet::empty();
@@ -61,23 +57,6 @@ fn run(args: Args) -> io::Result<()> {
     mask.thread_block()?;
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
     let signals = async_io::Async::new(signals)?;
-    if ready.is_some() {
-        let listening = async {
-            readiness::wait_for_listeners(
-                &args.manifest_directory,
-                Instant::now() + Duration::from_secs(15),
-            )
-            .await?;
-            Ok::<_, io::Error>(true)
-        };
-        let stopping = async {
-            wait_for_stop(&signals).await?;
-            Ok(false)
-        };
-        if !futures_lite::future::block_on(futures_lite::future::or(listening, stopping))? {
-            return Ok(());
-        }
-    }
     let vts: BTreeSet<_> = args.vts.iter().copied().collect();
     if vts.len() != args.vts.len() {
         return Err(io::Error::new(

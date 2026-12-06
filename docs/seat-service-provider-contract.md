@@ -17,11 +17,11 @@ Manifests and socket directory paths must not be group/world writable or use
 symlinks. Authenticate the root peer with Unix socket credentials before
 processing requests. Use the shared [`seat-control` crate and wire contract][wire].
 
-A supervisor starts the provider independently. When `seat-contextd` is started
-with a readiness FD it probes each configured listener. A probe connects and
-checks credentials but sends no protocol frame. Passing it says only that the
-socket is listening, not that the provider can serve an open or that its own
-application API is ready. The manager establishes its working association lazily.
+A supervisor starts the provider independently. `seat-contextd` does not read
+manifests or probe listeners for startup readiness. On `OpenService`, it
+establishes and authenticates the working association lazily, retrying temporary
+connection errors before sending any protocol frame. The connection wait and
+provider exchange share the same six-second end-to-end request deadline.
 
 ## Handle the five control requests
 

@@ -23,7 +23,7 @@ for i in $(seq 1 100); do
     sleep .02
 done
 [ -S "$fixture/bus.sock" ] || exit 1
-"$2" --bus-address "$address" --lock-file "$fixture/context.lock" --manifest-directory "$fixture/nonexistent-manifests" > "$fixture/context.log" 2>&1 &
+"$2" --bus-address "$address" --manifest-directory "$fixture/nonexistent-manifests" > "$fixture/context.log" 2>&1 &
 daemon_pid=$!
 sleep .2
 if ! timeout 20 "$3" check "$address"; then

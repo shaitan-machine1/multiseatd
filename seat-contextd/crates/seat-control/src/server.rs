@@ -11,12 +11,12 @@ use std::{
     os::{
         fd::{AsFd, OwnedFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
-            net::UnixStream,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::{SocketAddr, UnixStream},
         },
     },
     path::{Component, Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -105,13 +105,13 @@ struct Association {
     next: u64,
 }
 impl Association {
-    async fn call(&mut self, operation: &Operation) -> io::Result<Frame> {
+    async fn call(&mut self, operation: &Operation, at: Instant) -> io::Result<Frame> {
         let id = self.next;
         self.next = self
             .next
             .checked_add(1)
             .ok_or_else(|| io::Error::other("request ID exhausted"))?;
-        self.socket.exchange(Frame::request(id, operation)?).await
+        deadline(at, self.socket.exchange(Frame::request(id, operation)?)).await
     }
 }
 #[derive(Default)]
@@ -154,6 +154,7 @@ impl Drop for Session<'_> {
 /// an unmatched reply for the next caller. No business operation is auto-retried.
 pub struct Client {
     path: PathBuf,
+    connecting: Mutex<()>,
     link: Mutex<Link>,
 }
 impl Client {
@@ -203,22 +204,75 @@ impl Client {
                 "manifest must contain one absolute socket path",
             ));
         }
+        let path = PathBuf::from(endpoint);
+        SocketAddr::from_pathname(&path)?;
+        if endpoint.ends_with('/')
+            || path.file_name().is_none()
+            || path.components().any(|part| part == Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid endpoint path",
+            ));
+        }
         Ok(Self {
-            path: PathBuf::from(endpoint),
+            path,
+            connecting: Mutex::default(),
             link: Mutex::default(),
         })
     }
-    /// Check that the manifest endpoint is listening. This does not introduce a
-    /// context or guarantee that the provider has started processing requests.
-    pub async fn probe_listener(&self) -> io::Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no parent"))?;
-        root_directory(parent)?;
+
+    /// Called without a seat or transport lock. The gate is only for publishing
+    /// an association; transitions never acquire it or connect to a provider.
+    pub async fn connect(&self, context: Uuid, at: Instant) -> io::Result<()> {
+        deadline(at, async {
+            let _gate = self.connecting.lock().await;
+            {
+                let link = self.link.lock().await;
+                link.check(context)?;
+                if link.association.is_some() {
+                    return Ok(());
+                }
+            }
+            loop {
+                match deadline(at, self.connect_once()).await {
+                    Ok(socket) => {
+                        let mut link = self.link.lock().await;
+                        link.association = Some(Association {
+                            socket,
+                            contexts: BTreeSet::new(),
+                            next: 1,
+                        });
+                        return Ok(());
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        Timer::after(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+    }
+
+    async fn connect_once(&self) -> io::Result<Socket> {
+        root_directory(self.path.parent().expect("validated endpoint path"))?;
+        let metadata = std::fs::symlink_metadata(&self.path)?;
+        if !metadata.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "endpoint is not a Unix socket",
+            ));
+        }
         let stream = Async::<UnixStream>::connect(&self.path).await?;
-        crate::transport::root_peer(stream.get_ref().as_fd())?;
-        Ok(())
+        Socket::new(stream.into_inner()?)
     }
 
     /// Nonblocking observation for the daemon's own control-loss source. Never
@@ -255,30 +309,18 @@ impl Client {
         let context = operation.context();
         let mut guard = deadline(at, async { Ok(self.link.lock().await) }).await?;
         guard.check(context)?;
-        let mut session = Session {
-            link: &mut guard,
-            armed: true,
-        };
-        let result = deadline(at, async {
-            if session.link.association.is_none() {
-                let parent = self.path.parent().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no parent")
-                })?;
-                root_directory(parent)?;
-                // Local Unix connect performs no peer application work. Authenticate
-                // after connect; protected parents prevent unprivileged substitution.
-                let stream = UnixStream::connect(&self.path)?;
-                session.link.association = Some(Association {
-                    socket: Socket::new(stream)?,
-                    contexts: BTreeSet::new(),
-                    next: 1,
-                });
-            }
-            let association = session
-                .link
-                .association
-                .as_mut()
-                .expect("association initialized");
+        if guard.association.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "provider association was lost before open",
+            ));
+        }
+        deadline(at, async {
+            let mut session = Session {
+                link: &mut guard,
+                armed: true,
+            };
+            let association = session.link.association.as_mut().unwrap();
             if !association.contexts.contains(&context) {
                 if association.contexts.len() >= crate::MAX_CONTEXTS {
                     return Err(io::Error::new(
@@ -290,11 +332,14 @@ impl Client {
                 // uncertain result must never become a successful no-op close.
                 association.contexts.insert(context);
                 let opened = association
-                    .call(&Operation::OpenContext {
-                        context,
-                        seat: seat.into(),
-                        enabled,
-                    })
+                    .call(
+                        &Operation::OpenContext {
+                            context,
+                            seat: seat.into(),
+                            enabled,
+                        },
+                        at,
+                    )
                     .await?;
                 if opened.status != Status::Success {
                     if matches!(
@@ -304,24 +349,22 @@ impl Client {
                         return Err(effect_error("context introduction", &opened));
                     }
                     association.contexts.remove(&context);
+                    session.armed = false;
                     return Ok(opened);
                 }
             }
-            let reply = association.call(&operation).await?;
+            let reply = association.call(&operation, at).await?;
             if matches!(
                 reply.status,
                 Status::WithdrawalFailed | Status::CriticalFailure
             ) {
                 return Err(effect_error("service open", &reply));
             }
+            // Only a correlated, fully decoded result leaves this association usable.
+            session.armed = false;
             Ok(reply)
         })
-        .await;
-        // Only a correlated, fully decoded result leaves this association usable.
-        if result.is_ok() {
-            session.armed = false;
-        }
-        result
+        .await
     }
     /// State changes apply only to already-introduced contexts. Never connect to
     /// an absent service just because a context changes policy.
@@ -348,7 +391,7 @@ impl Client {
             armed: true,
         };
         let association = session.link.association.as_mut().unwrap();
-        let reply = deadline(at, association.call(&operation)).await?;
+        let reply = association.call(&operation, at).await?;
         if reply.status != Status::Success {
             session.armed = !matches!(reply.status, Status::Busy | Status::NotReady);
             return Err(effect_error("context transition", &reply));
@@ -423,6 +466,7 @@ mod tests {
         };
         let client = Client {
             path: "/nonexistent/control".into(),
+            connecting: Mutex::default(),
             link: Mutex::new(link),
         };
         future::block_on(async {

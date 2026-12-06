@@ -13,7 +13,6 @@ use dbus::{
     nonblock::{NonblockReply, Process, Proxy, SyncConnection},
 };
 use seat_context::{BUS_NAME, ContextId, ErrorKind, INTERFACE_NAME, INTROSPECTION, OBJECT_PATH};
-use seat_control::Requester;
 use std::{
     ffi::CString,
     io,
@@ -192,6 +191,7 @@ fn id(text: &str) -> Result<ContextId, Error> {
 async fn credentials(
     message: &Message,
     connection: &Arc<SyncConnection>,
+    at: Instant,
 ) -> Result<dbus::arg::PropMap, Error> {
     let sender = message
         .sender()
@@ -203,7 +203,8 @@ async fn credentials(
     let proxy = Proxy::new(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
-        Duration::from_secs(2),
+        at.saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2)),
         connection.clone(),
     );
     let (credentials,): (dbus::arg::PropMap,) = proxy
@@ -276,7 +277,7 @@ async fn dispatch(
     );
     let needs_process = matches!(member.as_str(), "OpenContext" | "OpenService");
     let credential = if root || needs_process {
-        Some(credentials(message, connection).await?)
+        Some(credentials(message, connection, at).await?)
     } else {
         None
     };
@@ -323,19 +324,11 @@ async fn dispatch(
         "OpenService" => {
             let (service, payload, authority): (String, Vec<u8>, dbus::arg::OwnedFd) =
                 arguments(message)?;
-            let requester = requester.unwrap();
-            let fingerprint = Requester {
-                pid: requester.pid,
-                start_time: requester.start_time,
-            };
-            if !requester.is_alive().map_err(unauthorized)? {
-                return Err(unauthorized("requester exited before admission"));
-            }
             let descriptor = manager
                 .open_service(
                     &service,
                     owned_fd(authority).as_fd(),
-                    fingerprint,
+                    &requester.unwrap(),
                     payload,
                     at,
                 )

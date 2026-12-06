@@ -53,6 +53,11 @@ D-Bus destination or generic payload type.
 
 D-Bus `OpenService(service_provider, payload, authority_fd)` returns exactly
 one owned `service_fd`, with no public instance ID or separate close method.
+An unknown provider returns `NotFound`. Before sending any frame, the daemon
+can wait for a temporarily unavailable socket without holding the seat lock.
+Unsafe paths or unauthenticated peers are not retried. Connection timeout
+returns `NotReady` naming the provider. Connection and protocol exchange use
+one deadline; a successful connect does not extend it.
 
 - seat-deviced, empty bytes: seatd application endpoint.
 - seat-deviced, byte `1` then big-endian u32 explicit UID: lifetime-only FD for

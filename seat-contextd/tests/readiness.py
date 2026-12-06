@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run under a private mount/user/PID/network namespace with a disposable /run."""
+"""Run with namespace root and a disposable /run."""
 import os
 from pathlib import Path
 import select
@@ -16,6 +16,8 @@ def main(binary):
         root = Path(tmp)
         manifests = root / 'manifests'
         manifests.mkdir(mode=0o700)
+        (manifests / 'missing').write_text(str(root / 'missing.sock') + '\n')
+        (manifests / 'unsafe').symlink_to(root / 'missing.sock')
         bus = subprocess.Popen(
             ['dbus-daemon', '--session', '--nofork', '--print-address=1',
              '--address=unix:path=' + str(root / 'bus')],
@@ -24,90 +26,34 @@ def main(binary):
         try:
             address = bus.stdout.readline().strip()
             assert address.startswith('unix:path=' + str(root))
-
-            def spawn():
+            with socket.socket(socket.AF_UNIX) as listener:
+                path = root / 'listening.sock'
+                listener.bind(str(path))
+                listener.listen()
+                (manifests / 'listening').write_text(str(path) + '\n')
                 read, write = os.pipe()
                 child = subprocess.Popen(
                     [binary, '--bus-address', address, '--manifest-directory',
-                     str(manifests), '--lock-file', str(root / 'lock'),
-                     '--ready-fd', str(write)],
-                    pass_fds=(write,), stderr=subprocess.PIPE,
+                     str(manifests), '--ready-fd', str(write)], pass_fds=(write,),
                 )
                 os.close(write)
-                return child, read
-
-            def stop(child, read):
-                if child.poll() is None:
-                    child.terminate()
                 try:
-                    child.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.communicate()
-                    raise
+                    assert select.select([read], [], [], 3)[0], 'readiness waited for providers'
+                    assert os.read(read, 100) == b'\n'
+                    assert os.read(read, 100) == b''
+                    assert not select.select([listener], [], [], 0.1)[0], 'startup probed a socket'
                 finally:
                     os.close(read)
-
-            def wait_bytes(read, value):
-                assert select.select([read], [], [], 5)[0], 'notification did not arrive'
-                assert os.read(read, 100) == value
-                assert os.read(read, 100) == b''
-
-            first = root / 'first.sock'
-            second = root / 'second.sock'
-            (manifests / 'first').write_text(str(first) + '\n')
-            (manifests / 'second').write_text(str(second) + '\n')
-            with socket.socket(socket.AF_UNIX) as a, socket.socket(socket.AF_UNIX) as b:
-                a.bind(str(first))
-                a.listen()
-                # A stale pathname must not qualify.
-                with socket.socket(socket.AF_UNIX) as stale:
-                    stale.bind(str(second))
-                child, read = spawn()
-                try:
-                    assert not select.select([read], [], [], 0.25)[0]
-                    second.unlink()
-                    b.bind(str(second))
-                    b.listen()
-                    # Neither listener has accepted a connection yet.
-                    wait_bytes(read, b'\n')
-                    for listener in (a, b):
-                        listener.settimeout(2)
-                        conn, _ = listener.accept()
-                        with conn:
-                            conn.settimeout(2)
-                            assert conn.recv(1) == b'', 'readiness sent a protocol request'
-                finally:
-                    stop(child, read)
-
-            # Unselected providers do not create expectations.
-            (manifests / 'first').unlink()
-            (manifests / 'second').unlink()
-            child, read = spawn()
-            try:
-                wait_bytes(read, b'\n')
-            finally:
-                stop(child, read)
-
-            (manifests / 'missing').write_text(str(root / 'missing.sock') + '\n')
-            child, read = spawn()
-            try:
-                assert select.select([read], [], [], 18)[0], 'startup wait was unbounded'
-                assert os.read(read, 100) == b'', 'readiness reported a missing listener'
-                assert child.wait(timeout=2) != 0
-                assert b'startup deadline (missing)' in child.stderr.read()
-            finally:
-                stop(child, read)
-            (manifests / 'missing').unlink()
-
-            (manifests / 'unsafe').symlink_to(first)
-            child, read = spawn()
-            try:
-                wait_bytes(read, b'')
-                assert child.wait(timeout=5) != 0
-                assert b'manifest unsafe' in child.stderr.read()
-            finally:
-                stop(child, read)
+                    child.terminate()
+                    if child.poll() is None:
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait()
+                            raise
+                    assert child.returncode == 0
+                    assert not Path('/run/seat-contextd.lock').exists()
         finally:
             bus.terminate()
             bus.communicate(timeout=5)

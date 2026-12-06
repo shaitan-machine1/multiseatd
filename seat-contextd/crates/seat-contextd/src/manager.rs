@@ -351,7 +351,7 @@ impl Manager {
         &self,
         service: &str,
         authority: BorrowedFd<'_>,
-        requester: Requester,
+        requester: &Master,
         payload: Vec<u8>,
         at: Instant,
     ) -> Result<OwnedFd> {
@@ -359,14 +359,25 @@ impl Manager {
             return Err(Error::invalid("service payload exceeds limit"));
         }
         let context = self.resolve(authority)?;
-        let sequence = self.sequence(&context.seat);
-        let _guard = admission(&sequence, at).await?;
-        context.live()?;
+        check_requester(requester)?;
         let client = self.service(service)?;
         let id = context.id.to_string().parse().expect("canonical UUID");
+        client.connect(id, at).await.map_err(|error| {
+            control_error(std::io::Error::new(
+                error.kind(),
+                format!("provider {service}: {error}"),
+            ))
+        })?;
+        let sequence = self.sequence(&context.seat);
+        let _guard = admission(&sequence, at).await?;
+        self.resolve(authority)?;
+        check_requester(requester)?;
         let operation = Operation::OpenService {
             context: id,
-            requester,
+            requester: Requester {
+                pid: requester.pid,
+                start_time: requester.start_time,
+            },
             payload,
         };
         let enabled = context.policy.lock().unwrap().effective;
@@ -379,7 +390,8 @@ impl Manager {
         }
         // Publication revalidates context lifetime. On failure the reply owns
         // and closes the client endpoint; the provider handles its peer closure.
-        context.live()?;
+        self.resolve(authority)?;
+        check_requester(requester)?;
         reply.descriptor.ok_or_else(|| {
             Error::new(
                 ErrorKind::CriticalFailure,
@@ -590,6 +602,15 @@ async fn admission<'a>(
         .await
         .map_err(|e| Error::new(ErrorKind::Busy, e))
 }
+fn check_requester(requester: &Master) -> Result<()> {
+    if !requester
+        .is_alive()
+        .map_err(|e| Error::new(ErrorKind::NotAuthorized, e))?
+    {
+        return Err(Error::new(ErrorKind::NotAuthorized, "requester exited"));
+    }
+    Ok(())
+}
 fn authority_error(error: AuthorityError) -> Error {
     Error::new(
         match error {
@@ -622,6 +643,8 @@ fn status_error(status: Status, bytes: &[u8]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seat_control::server::Socket;
+    use std::os::fd::AsFd;
     fn manager() -> Manager {
         Manager::new("/nonexistent/no-autostart".into(), BTreeSet::new(), None).unwrap()
     }
@@ -714,6 +737,261 @@ mod tests {
             manager.activate(id, budget()).await.unwrap();
         });
     }
+    // Run with `--ignored` as root in a private mount namespace with tmpfs /run.
+    fn provider_fixture() -> (tempfile::TempDir, Manager) {
+        let root = tempfile::Builder::new()
+            .prefix("provider-test-")
+            .tempdir_in("/run")
+            .unwrap();
+        let manifests = root.path().join("manifests");
+        std::fs::create_dir(&manifests).unwrap();
+        for name in ["late", "ready", "bad"] {
+            std::fs::write(
+                manifests.join(name),
+                root.path()
+                    .join(name)
+                    .join("sock")
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            )
+            .unwrap();
+        }
+        let mut manager = Manager::new(manifests, BTreeSet::new(), None).unwrap();
+        // Model VT policy without claiming real VTs.
+        manager.vts.extend([7, 8]);
+        (root, manager)
+    }
+
+    async fn serve_opens(listener: &std::os::unix::net::UnixListener, enabled: bool, count: usize) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = Socket::new(stream).unwrap();
+        let introduce = socket.receive().await.unwrap();
+        assert!(
+            matches!(introduce.operation().unwrap(), Operation::OpenContext { enabled: e, .. } if e == enabled)
+        );
+        socket
+            .send(introduce.response(Status::Success, vec![], None).unwrap())
+            .await
+            .unwrap();
+        for _ in 0..count {
+            let open = socket.receive().await.unwrap();
+            assert!(matches!(
+                open.operation().unwrap(),
+                Operation::OpenService { .. }
+            ));
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            socket
+                .send(
+                    open.response(Status::Success, vec![], Some(a.into()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root in a private namespace with disposable /run"]
+    fn lazy_connect_does_not_block_foreground_or_other_provider() {
+        use futures_lite::future::{block_on, poll_once, zip};
+        use std::os::unix::net::UnixListener;
+        let (root, manager) = provider_fixture();
+        let requester = Master::current();
+        let (authority, id) = manager
+            .create_context(VT_SEAT, 7, requester.clone())
+            .unwrap();
+        let at = Instant::now() + Duration::from_secs(3);
+        block_on(async {
+            manager.foreground(Some(7), at).await.unwrap();
+            manager.activate(id, at).await.unwrap();
+            let mut first = std::pin::pin!(manager.open_service(
+                "late",
+                authority.as_fd(),
+                &requester,
+                vec![],
+                at
+            ));
+            let mut second = std::pin::pin!(manager.open_service(
+                "late",
+                authority.as_fd(),
+                &requester,
+                vec![],
+                at
+            ));
+            assert!(poll_once(first.as_mut()).await.is_none());
+            assert!(poll_once(second.as_mut()).await.is_none());
+            manager.foreground(Some(8), budget()).await.unwrap();
+            let ready = root.path().join("ready");
+            std::fs::create_dir(&ready).unwrap();
+            let listener = UnixListener::bind(ready.join("sock")).unwrap();
+            let (result, ()) = zip(
+                manager.open_service("ready", authority.as_fd(), &requester, vec![], at),
+                serve_opens(&listener, false, 1),
+            )
+            .await;
+            result.unwrap();
+            let late = root.path().join("late");
+            std::fs::create_dir(&late).unwrap();
+            let stale = late.join("sock");
+            drop(UnixListener::bind(&stale).unwrap());
+            async_io::Timer::after(Duration::from_millis(60)).await;
+            assert!(poll_once(first.as_mut()).await.is_none());
+            std::fs::remove_file(&stale).unwrap();
+            let listener = UnixListener::bind(stale).unwrap();
+            let ((one, two), ()) = zip(zip(first, second), async {
+                let listener = async_io::Async::new(listener).unwrap();
+                listener.readable().await.unwrap();
+                serve_opens(listener.get_ref(), false, 2).await;
+                assert_eq!(
+                    listener.get_ref().accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            })
+            .await;
+            one.unwrap();
+            two.unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires root in a private namespace with disposable /run"]
+    fn lazy_connect_rechecks_authority_and_bounds_waits() {
+        use futures_lite::future::{block_on, poll_once};
+        use std::os::unix::net::UnixListener;
+        let (root, manager) = provider_fixture();
+        let requester = Master::current();
+        let (authority, id) = manager
+            .create_context("seat-A", 0, requester.clone())
+            .unwrap();
+        block_on(async {
+            let open =
+                |name, at| manager.open_service(name, authority.as_fd(), &requester, vec![], at);
+            assert_eq!(
+                open("unknown", budget()).await.unwrap_err().kind,
+                ErrorKind::NotFound
+            );
+            std::os::unix::fs::symlink("late", root.path().join("bad")).unwrap();
+            let err = open("bad", budget()).await.unwrap_err();
+            assert!(err.text.contains("unsafe root directory chain"));
+            let err = open("late", Instant::now() + Duration::from_millis(60))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::NotReady);
+            assert!(err.text.contains("provider late") && err.text.contains("deadline"));
+            let mut pending = std::pin::pin!(open("late", budget()));
+            assert!(poll_once(pending.as_mut()).await.is_none());
+            manager.remove(id, budget()).await.unwrap();
+            let late = root.path().join("late");
+            std::fs::create_dir(&late).unwrap();
+            let listener = UnixListener::bind(late.join("sock")).unwrap();
+            assert_eq!(pending.await.unwrap_err().kind, ErrorKind::NotAuthorized);
+            let (accepted, _) = listener.accept().unwrap();
+            assert!(
+                !Socket::new(accepted)
+                    .unwrap()
+                    .idle_connection_lost()
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires root in a private namespace with disposable /run"]
+    fn lazy_connect_shares_exchange_deadline_and_does_not_replay() {
+        use futures_lite::future::{block_on, poll_once, zip};
+        use std::os::unix::net::UnixListener;
+        let (root, manager) = provider_fixture();
+        let requester = Master::current();
+        let (authority, _) = manager
+            .create_context("seat-A", 0, requester.clone())
+            .unwrap();
+        block_on(async {
+            let at = Instant::now() + Duration::from_millis(350);
+            let open = |at| manager.open_service("late", authority.as_fd(), &requester, vec![], at);
+            let mut pending = std::pin::pin!(open(at));
+            assert!(poll_once(pending.as_mut()).await.is_none());
+            async_io::Timer::after(Duration::from_millis(150)).await;
+            let late = root.path().join("late");
+            std::fs::create_dir(&late).unwrap();
+            let listener =
+                async_io::Async::new(UnixListener::bind(late.join("sock")).unwrap()).unwrap();
+            let (result, ()) = zip(pending, async {
+                use seat_control::server::deadline;
+                let (stream, _) = deadline(at, listener.accept()).await.unwrap();
+                let mut socket = Socket::new(stream.into_inner().unwrap()).unwrap();
+                let introduce = deadline(at, socket.receive()).await.unwrap();
+                assert!(matches!(
+                    introduce.operation().unwrap(),
+                    Operation::OpenContext { .. }
+                ));
+                socket
+                    .send(introduce.response(Status::Success, vec![], None).unwrap())
+                    .await
+                    .unwrap();
+                let frame = deadline(at, socket.receive()).await.unwrap();
+                assert!(matches!(
+                    frame.operation().unwrap(),
+                    Operation::OpenService { .. }
+                ));
+                // The frame was received, but its outcome cannot be determined.
+                let error = deadline(at + Duration::from_millis(125), socket.receive())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            })
+            .await;
+            assert_eq!(result.unwrap_err().kind, ErrorKind::NotReady);
+            let error = open(budget()).await.unwrap_err();
+            assert!(error.text.contains("cleanup is unconfirmed"));
+            assert_eq!(
+                listener.get_ref().accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires root and Python in a private namespace with disposable /run"]
+    fn lazy_connect_rejects_nonroot_peer() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::{fs::PermissionsExt, process::CommandExt},
+            process::{Command, Stdio},
+        };
+        let (root, manager) = provider_fixture();
+        let requester = Master::current();
+        let (authority, _) = manager
+            .create_context("seat-A", 0, requester.clone())
+            .unwrap();
+        let staging = root.path().join("staging");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut child = Command::new("python3")
+            .args(["-uc", "import socket, sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); print('ready'); sys.stdin.read()"])
+            .arg(staging.join("sock")).uid(65534).gid(65534)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        let bad = root.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::rename(staging.join("sock"), bad.join("sock")).unwrap();
+        let error = futures_lite::future::block_on(manager.open_service(
+            "bad",
+            authority.as_fd(),
+            &requester,
+            vec![],
+            budget(),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotReady);
+        assert!(!error.text.contains("deadline"), "{error}");
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn vt_validation_and_non_vt_foreground_are_explicit() {
         futures_lite::future::block_on(async {

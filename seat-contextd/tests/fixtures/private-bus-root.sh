@@ -55,7 +55,7 @@ for i in $(seq 1 100); do
     sleep .02
 done
 [ -S "$root/fixture/bus.sock" ] || exit 1
-chroot "$root" /fixture/seat-contextd --bus-address unix:path=/fixture/bus.sock --lock-file /fixture/context.lock --manifest-directory /fixture/manifests > "$root/fixture/context.log" 2>&1 &
+chroot "$root" /fixture/seat-contextd --bus-address unix:path=/fixture/bus.sock --manifest-directory /fixture/manifests > "$root/fixture/context.log" 2>&1 &
 daemon_pid=$!
 # Allow explicit name acquisition before opening the synchronous SDK.
 sleep .2
