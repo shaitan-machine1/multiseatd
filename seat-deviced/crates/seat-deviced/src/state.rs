@@ -260,8 +260,13 @@ impl State {
             return Ok(());
         }
         let resources = Arc::new(Resources::new(8192)?);
-        let (broker, control, incoming) =
-            Broker::new(name.into(), self.synthetic, resources, self.effects.clone());
+        let (broker, control, incoming) = Broker::new(
+            name.into(),
+            self.synthetic,
+            name == seat_control::VT_SEAT,
+            resources,
+            self.effects.clone(),
+        );
         let failures = self.events.clone();
         let seat_name = name.to_owned();
         let driver = self.executor.spawn(async move {

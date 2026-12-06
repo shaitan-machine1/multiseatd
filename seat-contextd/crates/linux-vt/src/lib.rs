@@ -19,6 +19,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 pub struct SignalMask {
     original: SigSet,
@@ -61,6 +62,7 @@ pub enum Notice {
 enum Command {
     Foreground(oneshot::Sender<io::Result<u32>>),
     Switch(u32, oneshot::Sender<io::Result<()>>),
+    Graphics(u32, bool, Instant, oneshot::Sender<io::Result<()>>),
     Release(bool, oneshot::Sender<io::Result<()>>),
     Restore(oneshot::Sender<io::Result<()>>),
     Shutdown(oneshot::Sender<io::Result<()>>),
@@ -102,6 +104,11 @@ impl Control {
     pub async fn request_switch(&self, target: u32) -> io::Result<()> {
         let (reply, result) = oneshot::channel();
         self.submit(Command::Switch(target, reply))?;
+        result.await.map_err(|_| stopped())?
+    }
+    pub async fn set_graphics(&self, vt: u32, graphics: bool, at: Instant) -> io::Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.submit(Command::Graphics(vt, graphics, at, reply))?;
         result.await.map_err(|_| stopped())?
     }
     pub async fn acknowledge_release(&self) -> io::Result<()> {
@@ -337,7 +344,9 @@ fn failed_cleanup(
             Command::Foreground(reply) => {
                 let _ = reply.send(Err(stopped()));
             }
-            Command::Switch(_, reply) | Command::Release(_, reply) => {
+            Command::Switch(_, reply)
+            | Command::Graphics(.., reply)
+            | Command::Release(_, reply) => {
                 let _ = reply.send(Err(stopped()));
             }
         }
@@ -380,6 +389,9 @@ fn run(
                 }
                 Command::Switch(target, reply) => {
                     let _ = reply.send(native.request_switch(target));
+                }
+                Command::Graphics(vt, graphics, at, reply) => {
+                    let _ = reply.send(before(at, || native.set_graphics(vt, graphics)));
                 }
                 Command::Release(allow, reply) => {
                     let _ = reply.send(native.release(allow));
@@ -439,6 +451,12 @@ fn notify(event: &OwnedFd) {
             size_of::<u64>(),
         );
     }
+}
+fn before<T>(at: Instant, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    if Instant::now() >= at {
+        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+    }
+    action()
 }
 fn stopped() -> io::Error {
     io::Error::from_raw_os_error(libc::ESHUTDOWN)

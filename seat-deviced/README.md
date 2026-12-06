@@ -51,8 +51,12 @@ mandatory startup ordering: contextd attaches lazily.
   ACK/EOF and effects progress independently of the serialized policy owner.
 - Context close and control EOF fence and dispose their own resources. A new
   association cannot skip outstanding cleanup.
-- The application switch-session request returns EOPNOTSUPP. No reverse VT request,
-  direct-open/logind fallback or dummy success is provided.
+- Only a live enabled connection on the compiled VT seat (`seat0`) can request
+  a switch using the seatd application protocol. Targets are Linux VTs 1–63,
+  including VTs not claimed by contextd. Deviced requests `VT_ACTIVATE`
+  directly and reports whether the kernel accepted it, not whether the switch
+  completed. Contextd handles release/acquire and withdrawal. Non-VT seats and
+  synthetic test brokers do not issue kernel switches.
 
 Inventories exist only while a seat has shadow contexts. Monitor-before-enumerate
 reconciliation handles add/remove/change, path replacement and assignment moves.

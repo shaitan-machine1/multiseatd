@@ -23,4 +23,5 @@ seat-control = { workspace = true, features = ["server"] }
 thiserror.workspace = true
 
 [dev-dependencies]
+linux-vt = { path = "../linux-vt", features = ["test-support"] }
 tempfile = "3"

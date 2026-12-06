@@ -1,5 +1,6 @@
 //! Explicit mechanical fixture, never opens a terminal or sends a signal.
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 pub struct Fixture {
@@ -8,6 +9,11 @@ pub struct Fixture {
     pub foreground_calls: Arc<AtomicUsize>,
     pub restored: Arc<AtomicUsize>,
     pub fail_release: Arc<AtomicBool>,
+    pub fail_graphics: Arc<AtomicBool>,
+    pub fail_text: Arc<AtomicBool>,
+    /// Successful mode commands after the initial idle claim.
+    pub modes: Arc<Mutex<Vec<(u32, bool)>>>,
+    pub graphics: Arc<Mutex<BTreeSet<u32>>>,
     notices: mpsc::SyncSender<Notice>,
     event: Arc<OwnedFd>,
 }
@@ -45,6 +51,10 @@ impl Owner {
             foreground_calls: Arc::new(AtomicUsize::new(0)),
             restored: Arc::new(AtomicUsize::new(0)),
             fail_release: Arc::new(AtomicBool::new(false)),
+            fail_graphics: Arc::new(AtomicBool::new(false)),
+            fail_text: Arc::new(AtomicBool::new(false)),
+            modes: Arc::new(Mutex::new(Vec::new())),
+            graphics: Arc::new(Mutex::new(BTreeSet::new())),
             notices: notices.clone(),
             event: event.clone(),
         };
@@ -53,6 +63,10 @@ impl Owner {
         let queries = fixture.foreground_calls.clone();
         let restored = fixture.restored.clone();
         let fail_release = fixture.fail_release.clone();
+        let fail_graphics = fixture.fail_graphics.clone();
+        let fail_text = fixture.fail_text.clone();
+        let modes = fixture.modes.clone();
+        let graphics = fixture.graphics.clone();
         let native_event = event.clone();
         let native_failed = failed.clone();
         let thread = std::thread::Builder::new()
@@ -92,6 +106,28 @@ impl Owner {
                             };
                             let _ = reply.send(result);
                         }
+                        Command::Graphics(vt, enter, at, reply) => {
+                            let result = before(at, || {
+                                if !claimed.contains(&vt)
+                                    || (enter && vt != current.load(Ordering::Acquire))
+                                {
+                                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                                }
+                                if (if enter { &fail_graphics } else { &fail_text })
+                                    .load(Ordering::Acquire)
+                                {
+                                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                                }
+                                if enter {
+                                    graphics.lock().unwrap().insert(vt);
+                                } else {
+                                    graphics.lock().unwrap().remove(&vt);
+                                }
+                                modes.lock().unwrap().push((vt, enter));
+                                Ok(())
+                            });
+                            let _ = reply.send(result);
+                        }
                         Command::Release(allow, reply) => {
                             releases.fetch_add(1, Ordering::AcqRel);
                             let result = if fail_release.load(Ordering::Acquire) {
@@ -111,10 +147,12 @@ impl Owner {
                         Command::Restore(reply) => {
                             restored.fetch_add(claimed.len(), Ordering::AcqRel);
                             claimed.clear();
+                            graphics.lock().unwrap().clear();
                             let _ = reply.send(Ok(()));
                         }
                         Command::Shutdown(reply) => {
                             restored.fetch_add(claimed.len(), Ordering::AcqRel);
+                            graphics.lock().unwrap().clear();
                             let _ = reply.send(Ok(()));
                             return Ok(());
                         }

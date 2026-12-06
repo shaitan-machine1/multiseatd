@@ -23,6 +23,15 @@ one active context per VT; only the foreground active context is device-enabled.
 Occupied activation, including same-ID activation, is Busy. MoveToForeground
 requests and observes actual native switching without implicitly activating.
 
+Claimed Linux VTs remain in `VT_PROCESS` mode for the daemon's lifetime. An
+idle claimed VT is a text console with translated kernel keyboard input, not
+a login prompt. Only an effective foreground context needs graphics mode and
+`K_OFF`: the VT owner switches modes before enabling providers, and restores
+the idle modes after confirmed withdrawal. An unresolved mode change or
+withdrawal blocks replacement; a release acknowledgement follows both
+withdrawal and idle-mode restoration. Orderly daemon shutdown restores the
+original saved modes.
+
 `OpenContext(seat, vt)` requires UID0 and the bus-authenticated ProcessFD; no
 supplied PID or numeric-PID acquisition fallback. Master identity never changes
 on delegation. Authority is a distinct Unix stream capability checked by kernel

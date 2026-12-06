@@ -9,6 +9,9 @@ use std::io;
 use std::os::fd::OwnedFd;
 use uuid::Uuid;
 
+/// The single Linux VT-bound seat, shared by contextd and deviced.
+pub const VT_SEAT: &str = "seat0";
+
 pub const MAGIC: [u8; 4] = *b"SGSC";
 pub const VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 32;

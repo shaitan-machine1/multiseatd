@@ -111,8 +111,20 @@ impl Linux {
         let file = &self.terminals[&vt].file;
         let mut owned = owned_mode();
         pointer(file, VT_SETMODE, &mut owned)?;
-        value(file, KDSKBMODE, 4)?;
-        value(file, KDSETMODE, 1)
+        self.set_graphics(vt, false)
+    }
+    pub fn set_graphics(&self, vt: u32, graphics: bool) -> io::Result<()> {
+        let terminal = self
+            .terminals
+            .get(&vt)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "VT is not claimed"))?;
+        validate_owned(&terminal.file)?;
+        if graphics && self.foreground()? != vt {
+            return Err(io::Error::other("cannot enter graphics on a background VT"));
+        }
+        console_mode(terminal.keyboard, graphics, |request, mode| {
+            value(&terminal.file, request, mode)
+        })
     }
     pub fn foreground(&self) -> io::Result<u32> {
         let mut state = State::default();
@@ -242,6 +254,59 @@ const KDGETMODE: libc::c_ulong = 0x4b3b;
 const KDSETMODE: libc::c_ulong = 0x4b3a;
 const KDGKBMODE: libc::c_ulong = 0x4b44;
 const KDSKBMODE: libc::c_ulong = 0x4b45;
+const KD_TEXT: i32 = 0;
+const KD_GRAPHICS: i32 = 1;
+const K_XLATE: i32 = 1;
+const K_UNICODE: i32 = 3;
+const K_OFF: i32 = 4;
+
+fn console_mode(
+    saved_keyboard: i32,
+    graphics: bool,
+    mut set: impl FnMut(libc::c_ulong, i32) -> io::Result<()>,
+) -> io::Result<()> {
+    if graphics {
+        set(KDSKBMODE, K_OFF)?;
+        set(KDSETMODE, KD_GRAPHICS)
+    } else {
+        let keyboard = match saved_keyboard {
+            K_XLATE | K_UNICODE => saved_keyboard,
+            _ => K_UNICODE,
+        };
+        // Attempt both on restoration, even if entering text mode fails.
+        let display = set(KDSETMODE, KD_TEXT);
+        display.and(set(KDSKBMODE, keyboard))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn console_modes_recover_after_partial_ioctl_failure() {
+    let mut calls = Vec::new();
+    let mut set = |request, mode| {
+        calls.push((request, mode));
+        if request == KDSETMODE && mode == KD_GRAPHICS {
+            Err(io::Error::other("fixture graphics failure"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(console_mode(K_XLATE, true, &mut set).is_err());
+    console_mode(K_XLATE, false, &mut set).unwrap();
+    console_mode(K_OFF, false, &mut set).unwrap();
+    assert_eq!(
+        calls,
+        [
+            (KDSKBMODE, K_OFF),
+            (KDSETMODE, KD_GRAPHICS),
+            (KDSETMODE, KD_TEXT),
+            (KDSKBMODE, K_XLATE),
+            (KDSETMODE, KD_TEXT),
+            (KDSKBMODE, K_UNICODE),
+        ]
+    );
+}
+
 fn pointer<T>(file: &File, request: libc::c_ulong, value: &mut T) -> io::Result<()> {
     if unsafe { libc::ioctl(file.as_raw_fd(), request, value) } < 0 {
         Err(io::Error::last_os_error())

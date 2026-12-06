@@ -1,5 +1,5 @@
 //! Context-free socket/resource owner. Commands start work; dispatch never waits
-//! for State, a catalog callback, an ACK, native switching, or a kernel worker.
+//! for State, a catalog callback, an ACK, VT acquisition, or a kernel worker.
 use crate::{
     connection,
     connections::{Connections, Membership},
@@ -14,6 +14,7 @@ use server_execution::{Effects, Jobs, OwnedSemaphorePermit, Semaphore, mpsc, one
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -214,6 +215,7 @@ struct Completion {
 pub struct Broker {
     seat: String,
     synthetic: bool,
+    vt_bound: bool,
     commands: mpsc::Receiver<Command>,
     emergency: watch::Receiver,
     events: mpsc::Sender<Event>,
@@ -238,6 +240,7 @@ impl Broker {
     pub fn new(
         seat: String,
         synthetic: bool,
+        vt_bound: bool,
         resources: Arc<Resources>,
         workers: Arc<Effects>,
     ) -> (Self, Control, mpsc::Receiver<Event>) {
@@ -255,6 +258,7 @@ impl Broker {
             Self {
                 seat,
                 synthetic,
+                vt_bound,
                 commands: receiver,
                 emergency: stopped,
                 events,
@@ -562,13 +566,44 @@ impl Broker {
                 return Ok(());
             }
             wire::CLIENT_SWITCH_SESSION => {
-                self.connections
-                    .send(key, wire::error(libc::EOPNOTSUPP), None);
+                let target =
+                    wire::parse_i32(&packet.payload).map_err(io::Error::from_raw_os_error)?;
+                let reply = match self.switch_vt(key, target, request_kernel_switch) {
+                    Ok(()) => wire::empty(wire::SERVER_SESSION_SWITCHED),
+                    Err(error) => wire::error(error.raw_os_error().unwrap_or(libc::EIO)),
+                };
+                self.connections.send(key, reply, None);
             }
             _ => self.connections.close(key),
         }
         let _ = done.send(());
         Ok(())
+    }
+    fn switch_vt(
+        &self,
+        key: ConnectionKey,
+        target: i32,
+        request: impl FnOnce(i32, &dyn Fn() -> bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.synthetic || !self.vt_bound {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        if !(1..=63).contains(&target) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let permitted = || {
+            !self.stopping
+                && !self.resources.is_fenced()
+                && self.connections.get(&key).is_some_and(|entry| {
+                    entry.live()
+                        && entry.membership == Membership::Enabled
+                        && entry.epoch.as_ref().is_some_and(Permit::is_open)
+                })
+        };
+        if !permitted() {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        request(target, &permitted)
     }
     fn progress(&mut self) -> io::Result<()> {
         let keys: Vec<_> = self.bindings.keys().copied().collect();
@@ -868,6 +903,30 @@ impl Drop for Broker {
         self.resources.fence();
     }
 }
+fn request_kernel_switch(target: i32, permitted: &dyn Fn() -> bool) -> io::Result<()> {
+    let console = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open("/dev/tty0")?;
+    let metadata = console.metadata()?;
+    if metadata.uid() != 0
+        || metadata.mode() & libc::S_IFMT != libc::S_IFCHR
+        || libc::major(metadata.rdev()) != 4
+        || libc::minor(metadata.rdev()) != 0
+    {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    // Check the connection/enable epoch again after opening the device. Once
+    // admitted, only request the switch; contextd must still release the VT.
+    if !permitted() {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    const VT_ACTIVATE: libc::c_ulong = 0x5606;
+    if unsafe { libc::ioctl(console.as_raw_fd(), VT_ACTIVATE, target) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 fn finish(transaction: Transaction) {
     let reply = match transaction {
         Transaction::Allow(_, reply)
@@ -885,11 +944,74 @@ fn stopped() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vt_switch_uses_only_live_enabled_vt_seat_connections() {
+        let resources = Arc::new(Resources::new(16).unwrap());
+        let (mut broker, _, _) = Broker::new(
+            "test".into(),
+            false,
+            true,
+            resources.clone(),
+            Arc::new(Effects::new(2).unwrap()),
+        );
+        let key = ConnectionKey::generate();
+        let (port, _output, _closed) = connection::channel();
+        broker.connections.add(key, port);
+        assert!(broker.connections.open_seat(key));
+        let no_ioctl = |_, _: &dyn Fn() -> bool| panic!("unauthorized ioctl");
+        let code = |result: io::Result<()>| result.unwrap_err().raw_os_error().unwrap();
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EACCES);
+        let permit = Permit::new();
+        assert!(broker.connections.enable(key, Some(&permit)).unwrap());
+        for vt in [2, 9, 63] {
+            broker
+                .switch_vt(key, vt, |target, check| {
+                    assert!(check());
+                    assert_eq!(target, vt);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        for vt in [-1, 0, 64] {
+            assert_eq!(code(broker.switch_vt(key, vt, no_ioctl)), libc::EINVAL);
+        }
+        assert_eq!(
+            code(
+                broker.switch_vt(key, 2, |_, _| Err(io::Error::from_raw_os_error(
+                    libc::EPERM
+                )))
+            ),
+            libc::EPERM
+        );
+        broker.vt_bound = false;
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EOPNOTSUPP);
+        broker.vt_bound = true;
+        broker.synthetic = true;
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EOPNOTSUPP);
+        broker.synthetic = false;
+        // Pending disable/ACK can proceed immediately after a completed request.
+        assert!(broker.connections.pause(key));
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EACCES);
+        broker.connections.acknowledge(key);
+        assert_eq!(broker.connections[&key].membership, Membership::Disabled);
+        assert!(broker.connections.enable(key, Some(&permit)).unwrap());
+        broker
+            .switch_vt(key, 2, |_, check| {
+                permit.fence();
+                assert!(!check());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EACCES);
+        broker.connections.close(key);
+        assert_eq!(code(broker.switch_vt(key, 2, no_ioctl)), libc::EACCES);
+    }
     #[server_execution::test]
     async fn shutdown_settles_transports_after_policy_capture_is_retired() {
         let resources = Arc::new(Resources::new(16).unwrap());
         let (broker, control, events) = Broker::new(
             "seat-test".into(),
+            false,
             false,
             resources.clone(),
             Arc::new(Effects::new(2).unwrap()),

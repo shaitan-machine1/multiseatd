@@ -342,6 +342,9 @@ impl Resources {
     pub fn fence(&self) {
         self.closing.store(true, Ordering::Release);
     }
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
     /// A function-local removal batch, including originals no longer in slots.
     /// Never consults policy or callbacks while performing required withdrawal.
     pub fn revoke_unlisted(

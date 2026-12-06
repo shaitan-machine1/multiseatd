@@ -53,7 +53,11 @@ providers:
 
 - **Device stream:** an empty `seat-deviced` payload returns the seatd stream.
   The application talks directly to the provider. Device enable/disable
-  notifications and acknowledgements travel over that stream.
+  notifications and acknowledgements travel over that stream. An enabled,
+  live connection on the compiled VT seat can request a Linux VT switch via
+  the seatd `SWITCH_SESSION` operation. Deviced submits the request to the
+  kernel and does not wait for acquisition. Contextd still handles kernel
+  release/acquire and confirms withdrawal before releasing the old VT.
 - **Direct ACL demand:** `seat-deviced` takes byte `1` followed by the final
   UID as a big-endian `u32` (`UINT32_MAX` is invalid). The FD is lifetime-only.
   The demand applies while both the FD and the context's enabled state live.

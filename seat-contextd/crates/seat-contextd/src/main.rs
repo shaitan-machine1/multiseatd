@@ -207,10 +207,9 @@ async fn native_events(
             match notice {
                 linux_vt::Notice::ReleaseRequested => {
                     manager
-                        .foreground(None, at)
+                        .release_foreground(at)
                         .await
                         .map_err(io::Error::other)?;
-                    control.acknowledge_release().await?;
                 }
                 linux_vt::Notice::ForegroundAcquired => {
                     manager

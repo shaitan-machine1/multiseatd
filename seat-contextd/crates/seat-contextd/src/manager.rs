@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const VT_SEAT: &str = "seat0";
+use seat_control::VT_SEAT;
 pub const EFFECT_LIMIT: Duration = Duration::from_secs(6);
 #[derive(Debug)]
 pub struct Error {
@@ -45,6 +45,10 @@ struct Policy {
     effective: bool,
     closing: bool,
     cleanup_unconfirmed: bool,
+    // Set before submitting graphics ioctls, including uncertain/partial
+    // transitions. Only this context may settle its VT's modes.
+    graphics_pending: bool,
+    withdrawing: bool,
 }
 struct Context {
     id: ContextId,
@@ -69,6 +73,16 @@ impl Context {
             ));
         }
         Ok(())
+    }
+}
+fn needs_withdrawal(context: &Context) -> bool {
+    let policy = context.policy.lock().unwrap();
+    policy.effective || policy.graphics_pending
+}
+fn release_slot(state: &mut State, context: &Context) {
+    let slot = (context.seat.clone(), context.vt);
+    if state.active.get(&slot) == Some(&context.id) {
+        state.active.remove(&slot);
     }
 }
 struct State {
@@ -242,7 +256,47 @@ impl Manager {
     fn eligible(&self, context: &Context) -> bool {
         context.seat != VT_SEAT || self.state.lock().unwrap().foreground == Some(context.vt)
     }
+    async fn set_graphics(&self, context: &Context, graphics: bool, at: Instant) -> Result<()> {
+        let control = self.vt.as_ref().expect("VT context has native control");
+        seat_control::server::deadline(at, control.set_graphics(context.vt, graphics, at))
+            .await
+            .map_err(control_error)
+    }
+    async fn settle_modes(&self, context: &Context, at: Instant) -> Result<()> {
+        if context.policy.lock().unwrap().graphics_pending {
+            self.set_graphics(context, false, at).await?;
+            context.policy.lock().unwrap().graphics_pending = false;
+        }
+        Ok(())
+    }
     async fn enable(&self, context: &Context, at: Instant) -> Result<()> {
+        context.live()?;
+        if context.seat != VT_SEAT {
+            return self.enable_providers(context, at).await;
+        }
+        debug_assert!(!context.policy.lock().unwrap().graphics_pending);
+        context.policy.lock().unwrap().graphics_pending = true;
+        let (result, contacted_providers) = match self.set_graphics(context, true, at).await {
+            Ok(()) => (self.enable_providers(context, at).await, true),
+            Err(error) => (Err(error), false),
+        };
+        if let Err(error) = result {
+            let rollback = if contacted_providers {
+                self.disable(context, at).await
+            } else {
+                self.settle_modes(context, at).await
+            };
+            if let Err(rollback) = rollback {
+                return Err(Error::new(
+                    ErrorKind::CriticalFailure,
+                    format!("{error}; VT activation rollback incomplete: {rollback}"),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+    async fn enable_providers(&self, context: &Context, at: Instant) -> Result<()> {
         context.live()?;
         let id = context.id.to_string().parse().expect("canonical UUID");
         for service in self.services() {
@@ -257,6 +311,9 @@ impl Manager {
         Ok(())
     }
     async fn disable(&self, context: &Context, at: Instant) -> Result<()> {
+        if context.seat == VT_SEAT {
+            context.policy.lock().unwrap().withdrawing = true;
+        }
         let id = context.id.to_string().parse().expect("canonical UUID");
         for service in self.services() {
             service
@@ -265,6 +322,8 @@ impl Manager {
                 .map_err(control_error)?;
         }
         context.policy.lock().unwrap().effective = false;
+        self.settle_modes(context, at).await?;
+        context.policy.lock().unwrap().withdrawing = false;
         Ok(())
     }
     pub async fn activate(&self, id: ContextId, at: Instant) -> Result<()> {
@@ -279,8 +338,16 @@ impl Manager {
                 "active slot is occupied, including same-ID activation",
             ));
         }
-        if self.eligible(&context) {
-            self.enable(&context, at).await?;
+        if self.eligible(&context)
+            && let Err(error) = self.enable(&context, at).await
+        {
+            // Do not let a successor bypass incomplete rollback of this VT.
+            if context.policy.lock().unwrap().graphics_pending {
+                let mut state = self.state.lock().unwrap();
+                state.active.insert(slot, id);
+                Self::changed(&mut state);
+            }
+            return Err(error);
         }
         context.policy.lock().unwrap().active = true;
         let mut state = self.state.lock().unwrap();
@@ -293,12 +360,12 @@ impl Manager {
         let sequence = self.sequence(&context.seat);
         let _guard = admission(&sequence, at).await?;
         context.live()?;
-        if context.policy.lock().unwrap().effective {
+        if needs_withdrawal(&context) {
             self.disable(&context, at).await?;
         }
         context.policy.lock().unwrap().active = false;
         let mut state = self.state.lock().unwrap();
-        state.active.remove(&(context.seat.clone(), context.vt));
+        release_slot(&mut state, &context);
         Self::changed(&mut state);
         Ok(())
     }
@@ -334,8 +401,9 @@ impl Manager {
             return Err(control_error(error));
         }
         context.policy.lock().unwrap().effective = false;
+        self.settle_modes(&context, at).await?;
         let mut state = self.state.lock().unwrap();
-        state.active.remove(&(context.seat.clone(), context.vt));
+        release_slot(&mut state, &context);
         state.contexts.remove(&id);
         if !state
             .contexts
@@ -380,7 +448,16 @@ impl Manager {
             },
             payload,
         };
-        let enabled = context.policy.lock().unwrap().effective;
+        let enabled = {
+            let policy = context.policy.lock().unwrap();
+            if policy.withdrawing || (policy.graphics_pending && !policy.effective) {
+                return Err(Error::new(
+                    ErrorKind::NotReady,
+                    "VT withdrawal is incomplete",
+                ));
+            }
+            policy.effective
+        };
         let reply = client
             .open_service(operation, &context.seat, enabled, at)
             .await
@@ -530,6 +607,11 @@ impl Manager {
         }
         Ok(ids.into_iter().collect())
     }
+    pub async fn release_foreground(&self, at: Instant) -> Result<()> {
+        self.foreground(None, at).await?;
+        let control = self.vt.as_ref().expect("native release needs VT control");
+        control.acknowledge_release().await.map_err(control_error)
+    }
     pub async fn foreground(&self, observed: Option<u32>, at: Instant) -> Result<()> {
         let sequence = self.sequence(VT_SEAT);
         let _guard = admission(&sequence, at).await?;
@@ -547,8 +629,11 @@ impl Manager {
             .collect();
         // Withdraw every old effective context before enabling the successor.
         for context in &contexts {
-            if context.policy.lock().unwrap().effective && observed != Some(context.vt) {
+            if needs_withdrawal(context) && observed != Some(context.vt) {
                 self.disable(context, at).await?;
+                if !context.policy.lock().unwrap().active {
+                    release_slot(&mut self.state.lock().unwrap(), context);
+                }
             }
         }
         self.state.lock().unwrap().foreground = observed;
@@ -558,6 +643,7 @@ impl Manager {
                 policy.active
                     && !policy.closing
                     && !policy.effective
+                    && !policy.graphics_pending
                     && observed == Some(context.vt)
             };
             if eligible {
@@ -723,6 +809,100 @@ mod tests {
         });
     }
     #[test]
+    fn vt_modes_follow_foreground_and_confirmed_context_cleanup() {
+        futures_lite::future::block_on(async {
+            use std::sync::atomic::Ordering;
+            let vts = BTreeSet::from([7, 8, 9]);
+            let (mut owner, fixture) = linux_vt::Owner::synthetic(vts.clone(), 2).unwrap();
+            let control = owner.control();
+            let manager = Manager::new("/unused".into(), vts, Some(control.clone())).unwrap();
+            assert!(fixture.graphics.lock().unwrap().is_empty());
+            manager.foreground(Some(2), budget()).await.unwrap();
+            let (authority, id) = manager
+                .create_context(VT_SEAT, 7, Master::current())
+                .unwrap();
+            let (_next_authority, next) = manager
+                .create_context(VT_SEAT, 7, Master::current())
+                .unwrap();
+            manager.activate(id, budget()).await.unwrap();
+            assert!(fixture.modes.lock().unwrap().is_empty());
+            fixture.current.store(7, Ordering::Release);
+            manager.foreground(Some(7), budget()).await.unwrap();
+            assert!(manager.get_context(id).unwrap().effective);
+            assert_eq!(*fixture.graphics.lock().unwrap(), BTreeSet::from([7]));
+            fixture.fail_text.store(true, Ordering::Release);
+            assert!(manager.release_foreground(budget()).await.is_err());
+            assert_eq!(fixture.release_calls.load(Ordering::Acquire), 0);
+            assert_eq!(
+                manager.activate(next, budget()).await.unwrap_err().kind,
+                ErrorKind::Busy
+            );
+            fixture.fail_text.store(false, Ordering::Release);
+            manager.release_foreground(budget()).await.unwrap();
+            assert!(fixture.graphics.lock().unwrap().is_empty());
+            assert_eq!(fixture.release_calls.load(Ordering::Acquire), 1);
+            manager.foreground(Some(9), budget()).await.unwrap();
+            assert!(fixture.graphics.lock().unwrap().is_empty());
+            manager.foreground(Some(7), budget()).await.unwrap();
+            drop(authority);
+            assert!(manager.expired().unwrap().contains(&id));
+            manager.remove(id, budget()).await.unwrap();
+            assert!(fixture.graphics.lock().unwrap().is_empty());
+            manager.activate(next, budget()).await.unwrap();
+            manager.deactivate(next, budget()).await.unwrap();
+            assert_eq!(
+                *fixture.modes.lock().unwrap(),
+                [
+                    (7, true),
+                    (7, false),
+                    (7, true),
+                    (7, false),
+                    (7, true),
+                    (7, false)
+                ]
+            );
+            control.shutdown().await.unwrap();
+            while !owner.join_if_finished().unwrap() {
+                futures_lite::future::yield_now().await;
+            }
+        });
+    }
+    #[test]
+    fn failed_graphics_never_enables_and_unresolved_modes_hold_the_slot() {
+        futures_lite::future::block_on(async {
+            use std::sync::atomic::Ordering;
+            let vts = BTreeSet::from([7]);
+            let (mut owner, fixture) = linux_vt::Owner::synthetic(vts.clone(), 7).unwrap();
+            let control = owner.control();
+            let manager = Manager::new("/unused".into(), vts, Some(control.clone())).unwrap();
+            manager.foreground(Some(7), budget()).await.unwrap();
+            let (_authority, id) = manager
+                .create_context(VT_SEAT, 7, Master::current())
+                .unwrap();
+            let (_other_authority, other) = manager
+                .create_context(VT_SEAT, 7, Master::current())
+                .unwrap();
+            fixture.fail_graphics.store(true, Ordering::Release);
+            fixture.fail_text.store(true, Ordering::Release);
+            assert!(manager.activate(id, budget()).await.is_err());
+            let facts = manager.get_context(id).unwrap();
+            assert!(!facts.active && !facts.effective);
+            assert_eq!(
+                manager.activate(other, budget()).await.unwrap_err().kind,
+                ErrorKind::Busy
+            );
+            fixture.fail_text.store(false, Ordering::Release);
+            manager.remove(id, budget()).await.unwrap();
+            fixture.fail_graphics.store(false, Ordering::Release);
+            manager.activate(other, budget()).await.unwrap();
+            manager.remove(other, budget()).await.unwrap();
+            control.shutdown().await.unwrap();
+            while !owner.join_if_finished().unwrap() {
+                futures_lite::future::yield_now().await;
+            }
+        });
+    }
+    #[test]
     fn expired_admission_never_activates_later() {
         futures_lite::future::block_on(async {
             let manager = manager();
@@ -792,10 +972,99 @@ mod tests {
 
     #[test]
     #[ignore = "requires root in a private namespace with disposable /run"]
+    fn vt_release_requires_confirmed_provider_withdrawal() {
+        use futures_lite::future::{block_on, zip};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+        let (root, mut manager) = provider_fixture();
+        let (mut owner, fixture) = linux_vt::Owner::synthetic(manager.vts.clone(), 7).unwrap();
+        let control = owner.control();
+        manager.vt = Some(control.clone());
+        let dir = root.path().join("ready");
+        std::fs::create_dir(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("sock")).unwrap();
+        let requester = Master::current();
+        let (authority, id) = manager
+            .create_context(VT_SEAT, 7, requester.clone())
+            .unwrap();
+        block_on(async {
+            manager.foreground(Some(7), budget()).await.unwrap();
+            let client = async {
+                manager
+                    .open_service("ready", authority.as_fd(), &requester, vec![], budget())
+                    .await
+                    .unwrap();
+                manager.activate(id, budget()).await.unwrap();
+                assert!(manager.release_foreground(budget()).await.is_err());
+                assert!(manager.remove(id, budget()).await.is_err());
+                assert_eq!(fixture.release_calls.load(Ordering::Acquire), 0);
+                assert_eq!(*fixture.modes.lock().unwrap(), [(7, true)]);
+            };
+            let provider = async {
+                // Connect waits on a root listener; accept only after the client has connected.
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = Socket::new(stream).unwrap();
+                let open = socket.receive().await.unwrap();
+                assert!(matches!(
+                    open.operation().unwrap(),
+                    Operation::OpenContext { enabled: false, .. }
+                ));
+                socket
+                    .send(open.response(Status::Success, vec![], None).unwrap())
+                    .await
+                    .unwrap();
+                let service = socket.receive().await.unwrap();
+                let (fd, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                socket
+                    .send(
+                        service
+                            .response(Status::Success, vec![], Some(fd.into()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let enable = socket.receive().await.unwrap();
+                assert!(matches!(
+                    enable.operation().unwrap(),
+                    Operation::EnableContext(_)
+                ));
+                assert!(fixture.graphics.lock().unwrap().contains(&7));
+                socket
+                    .send(enable.response(Status::Success, vec![], None).unwrap())
+                    .await
+                    .unwrap();
+                let disable = socket.receive().await.unwrap();
+                assert!(matches!(
+                    disable.operation().unwrap(),
+                    Operation::DisableContext(_)
+                ));
+                assert!(fixture.graphics.lock().unwrap().contains(&7));
+                socket
+                    .send(
+                        disable
+                            .response(Status::WithdrawalFailed, b"fixture".to_vec(), None)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            };
+            zip(client, provider).await;
+            // Tear down synthetic state only; no host VT was opened by the fixture.
+            control.shutdown().await.unwrap();
+            while !owner.join_if_finished().unwrap() {
+                futures_lite::future::yield_now().await;
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires root in a private namespace with disposable /run"]
     fn lazy_connect_does_not_block_foreground_or_other_provider() {
         use futures_lite::future::{block_on, poll_once, zip};
         use std::os::unix::net::UnixListener;
-        let (root, manager) = provider_fixture();
+        let (root, mut manager) = provider_fixture();
+        let (mut owner, _) = linux_vt::Owner::synthetic(manager.vts.clone(), 7).unwrap();
+        manager.vt = Some(owner.control());
         let requester = Master::current();
         let (authority, id) = manager
             .create_context(VT_SEAT, 7, requester.clone())
@@ -850,7 +1119,11 @@ mod tests {
             .await;
             one.unwrap();
             two.unwrap();
+            owner.control().shutdown().await.unwrap();
         });
+        while !owner.join_if_finished().unwrap() {
+            std::thread::yield_now();
+        }
     }
 
     #[test]
