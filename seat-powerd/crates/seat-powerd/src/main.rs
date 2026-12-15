@@ -51,7 +51,7 @@ struct Args {
     fixture: Option<PathBuf>,
     #[arg(long, default_value_t = 5000)]
     inhibit_delay_ms: u64,
-    /// Notify this inherited pipe after claiming both D-Bus names.
+    /// Notify this inherited pipe after claiming org.SGLogin.SeatPowerd.
     #[arg(long)]
     ready_fd: Option<RawFd>,
     #[arg(long,default_value="kernel-default",value_parser=["kernel-default","s2idle","deep"])]
