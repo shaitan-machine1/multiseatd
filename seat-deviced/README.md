@@ -18,6 +18,20 @@ cargo clippy --locked -p seat-deviced --all-targets --all-features -- -D warning
 cargo build --locked -p seat-deviced --release --no-default-features
 ```
 
+To verify initial and delayed enable with real C libseat, supply a build with
+inherited `SEATD_FD` support. Build the opt-in broker test as a normal user,
+then run the test executable printed by Cargo inside a disposable user and
+network namespace. The mapped UID 0 satisfies libseat's peer credential check;
+no host devices or services are used.
+
+```sh
+cargo test --locked -p dev-broker --test libseat_initial_enable --no-run
+SGLOGIN_LIBSEAT_INCLUDE=/absolute/libseat/include \
+SGLOGIN_LIBSEAT_LIBRARY=/absolute/libseat/build/libseat.so.1 \
+  unshare --user --map-root-user --mount --net --propagation private \
+  /absolute/path/to/libseat_initial_enable-test-executable --ignored
+```
+
 Never run the native daemon on host devices for a source test. Unit fixtures own
 only disposable paths; synthetic device I/O is test-feature-only. Real DRM/input/
 VT acceptance requires separately authorized hardware testing. Source tests do

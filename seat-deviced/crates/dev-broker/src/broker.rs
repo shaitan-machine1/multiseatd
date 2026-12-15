@@ -185,6 +185,7 @@ impl Control {
 }
 struct Binding {
     permission: Option<Permit>,
+    unopened: bool,
     active: bool,
     job: bool,
     disable_deadline: Option<Instant>,
@@ -488,6 +489,7 @@ impl Broker {
             key,
             Binding {
                 permission,
+                unopened: true,
                 active: false,
                 job: false,
                 disable_deadline: None,
@@ -509,8 +511,24 @@ impl Broker {
         match packet.opcode {
             wire::CLIENT_OPEN_SEAT => {
                 if self.connections.open_seat(key) {
-                    self.connections
-                        .send(key, wire::seat_opened(&self.seat)?, None);
+                    let binding = self.bindings.get_mut(&key).expect("seat owner");
+                    // A first open cannot have retained devices: the protocol
+                    // only admits device requests on an enabled connection.
+                    // Never bypass the activation worker on a reopened seat.
+                    let first = std::mem::take(&mut binding.unopened);
+                    let immediate =
+                        if first && !binding.active && !binding.job && !self.devices.running(key) {
+                            binding.permission.as_ref()
+                        } else {
+                            None
+                        };
+                    if self.connections.reply_opened(
+                        key,
+                        wire::seat_opened(&self.seat)?,
+                        immediate,
+                    )? {
+                        binding.active = true;
+                    }
                 } else {
                     self.connections.send(key, wire::error(libc::EBUSY), None);
                 }
@@ -944,6 +962,139 @@ fn stopped() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_fixture(
+        permission: Option<Permit>,
+    ) -> (Broker, ConnectionKey, mpsc::Receiver<connection::Output>) {
+        let (mut broker, _, _) = Broker::new(
+            "seat-test".into(),
+            false,
+            false,
+            Arc::new(Resources::new(16).unwrap()),
+            Arc::new(Effects::new(2).unwrap()),
+        );
+        let key = ConnectionKey::generate();
+        let (port, output, _) = connection::channel();
+        broker.connections.add(key, port);
+        broker.devices.register(key).unwrap();
+        broker.bindings.insert(
+            key,
+            Binding {
+                permission,
+                unopened: true,
+                active: false,
+                job: false,
+                disable_deadline: None,
+                _quota: broker.quota.clone().try_acquire_owned().unwrap(),
+            },
+        );
+        (broker, key, output)
+    }
+
+    fn request(broker: &mut Broker, key: ConnectionKey, opcode: u16, payload: &[u8]) {
+        let (done, _) = oneshot::channel();
+        broker
+            .packet(connection::Request {
+                connection: key,
+                packet: wire::Packet {
+                    opcode,
+                    payload: payload.to_vec(),
+                },
+                done,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn first_open_with_a_grant_batches_enable_and_fences_on_withdrawal() {
+        let (mut broker, key, output) = open_fixture(Some(Permit::new()));
+        request(&mut broker, key, wire::CLIENT_OPEN_SEAT, &[]);
+        let batch = output.try_recv().unwrap();
+        let mut expected = wire::seat_opened("seat-test").unwrap();
+        expected.extend(wire::empty(wire::SERVER_ENABLE_SEAT));
+        assert_eq!(batch.bytes, expected);
+        assert!(batch.fd.is_none());
+        assert!(output.try_recv().is_err());
+        assert!(!broker.bindings[&key].unopened);
+        assert!(broker.bindings[&key].active && !broker.bindings[&key].job);
+        assert!(!broker.connections.enable_delivered(key));
+
+        let (reply, _) = oneshot::channel();
+        broker
+            .command(Command::Withdraw {
+                keys: vec![key],
+                remove: false,
+                reply,
+            })
+            .unwrap();
+        let disable = output.try_recv().unwrap();
+        assert_eq!(disable.bytes, wire::empty(wire::SERVER_DISABLE_SEAT));
+        assert!(!broker.connections[&key].epoch.as_ref().unwrap().is_open());
+        let path = b"/dev/null\0";
+        let mut payload = (path.len() as u16).to_ne_bytes().to_vec();
+        payload.extend(path);
+        request(&mut broker, key, wire::CLIENT_OPEN_DEVICE, &payload);
+        let denied = output.try_recv().unwrap();
+        assert_eq!(denied.bytes, wire::error(libc::EACCES));
+        assert!(denied.fd.is_none());
+        assert!(broker.connections.delivered(key, batch.tag.unwrap()));
+    }
+
+    #[test]
+    fn inactive_fenced_or_reopened_seat_sends_open_reply_only() {
+        let fenced = Permit::new();
+        fenced.fence();
+        for (permission, reopened) in [
+            (None, false),
+            (Some(fenced), false),
+            (Some(Permit::new()), true),
+        ] {
+            let (mut broker, key, output) = open_fixture(permission);
+            if reopened {
+                request(&mut broker, key, wire::CLIENT_OPEN_SEAT, &[]);
+                assert!(output.try_recv().is_ok());
+                request(&mut broker, key, wire::CLIENT_CLOSE_SEAT, &[]);
+                assert!(broker.connections.cleanup_completed(key, None));
+                // Emulate completion of the ordinary close worker.
+                broker.bindings.get_mut(&key).unwrap().active = false;
+                assert_eq!(
+                    output.try_recv().unwrap().bytes,
+                    wire::empty(wire::SERVER_SEAT_CLOSED)
+                );
+            }
+            request(&mut broker, key, wire::CLIENT_OPEN_SEAT, &[]);
+            let opened = output.try_recv().unwrap();
+            assert_eq!(opened.bytes, wire::seat_opened("seat-test").unwrap());
+            assert!(opened.tag.is_none());
+            assert_eq!(broker.connections[&key].membership, Membership::Disabled);
+            assert!(!broker.bindings[&key].active);
+            assert!(output.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn overflowing_initial_enable_fences_the_connection_without_a_retry() {
+        let (mut broker, key, output) = open_fixture(Some(Permit::new()));
+        for _ in 0..32 {
+            assert!(
+                broker
+                    .connections
+                    .send(key, wire::empty(wire::SERVER_PONG), None)
+            );
+        }
+        request(&mut broker, key, wire::CLIENT_OPEN_SEAT, &[]);
+        assert!(!broker.connections[&key].live());
+        assert!(!broker.connections[&key].epoch.as_ref().unwrap().is_open());
+        for _ in 0..32 {
+            assert_eq!(
+                output.try_recv().unwrap().bytes,
+                wire::empty(wire::SERVER_PONG)
+            );
+        }
+        assert!(output.try_recv().is_err());
+        assert!(!broker.connections.enable_delivered(key));
+    }
+
     #[test]
     fn vt_switch_uses_only_live_enabled_vt_seat_connections() {
         let resources = Arc::new(Resources::new(16).unwrap());

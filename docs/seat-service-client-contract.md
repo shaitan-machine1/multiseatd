@@ -33,7 +33,11 @@ open/close requests, device FD passing, enable/disable notifications and disable
 acknowledgments all go directly between libseat and `seat-deviced`.
 
 A context can open the stream before it is enabled; opening the stream does not
-by itself grant device access. The compositor dispatches libseat events and,
+by itself grant device access. On the first seat open on a fresh connection with
+an already valid grant, the broker can queue the open reply and first enable in
+one buffer. This does not guarantee one read or a synchronous enable callback.
+If the context is inactive, the open reply is sent alone and enable arrives only
+when access is ready. The compositor dispatches libseat events and,
 when notified of disable, stops using the devices and acknowledges with
 `libseat_disable_seat()`. Disabling the context withdraws device access without
 closing the stream, so it can be used again after enable. This stream is separate from the direct UID ACL service a

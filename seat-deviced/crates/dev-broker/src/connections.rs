@@ -138,13 +138,13 @@ impl<K: Copy + Ord> Connections<K> {
         entry.epoch = Some(permit.clone());
         Some(permit)
     }
-    pub fn enable(&mut self, key: K, epoch: Option<&Permit>) -> io::Result<bool> {
+    fn mark_enabled(&mut self, key: K, epoch: Option<&Permit>) -> io::Result<Option<u64>> {
         let entry = &self.entries[&key];
         if !entry.live()
             || entry.membership != Membership::Disabled
             || !epoch.is_some_and(Permit::is_open)
         {
-            return Ok(false);
+            return Ok(None);
         }
         self.tag = self
             .tag
@@ -154,7 +154,30 @@ impl<K: Copy + Ord> Connections<K> {
         entry.membership = Membership::Enabled;
         entry.enabled_tag = Some(self.tag);
         entry.epoch = epoch.map(|epoch| epoch.gated(entry.port.close.gate()));
-        Ok(self.send(key, wire::empty(wire::SERVER_ENABLE_SEAT), Some(self.tag)))
+        Ok(Some(self.tag))
+    }
+    pub fn enable(&mut self, key: K, epoch: Option<&Permit>) -> io::Result<bool> {
+        let Some(tag) = self.mark_enabled(key, epoch)? else {
+            return Ok(false);
+        };
+        Ok(self.send(key, wire::empty(wire::SERVER_ENABLE_SEAT), Some(tag)))
+    }
+    /// Finish an open. Pass a permit only if the broker has proved that no
+    /// device activation work is needed. The tag covers the whole reply.
+    pub fn reply_opened(
+        &mut self,
+        key: K,
+        mut reply: Vec<u8>,
+        immediate: Option<&Permit>,
+    ) -> io::Result<bool> {
+        let tag = self.mark_enabled(key, immediate)?;
+        if tag.is_some() {
+            reply.extend(wire::empty(wire::SERVER_ENABLE_SEAT));
+        }
+        // On queue failure the port closes, fencing the connection. Do not
+        // fall back to a second OPENED reply or leave an untracked enable.
+        self.send(key, reply, tag);
+        Ok(tag.is_some())
     }
     /// True means an ACK is still owed. Caller enforces its shared deadline by
     /// permanently closing the connection, never by recycling an ACK cycle.

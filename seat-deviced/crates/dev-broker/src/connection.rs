@@ -229,7 +229,56 @@ pub async fn run<K: Copy + Send + 'static>(
 mod tests {
     use super::*;
     use crate::seatd::protocol as wire;
+    use futures_lite::io::AsyncReadExt;
+    use nix::sys::socket::{setsockopt, sockopt::SndBuf};
     use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+
+    #[server_execution::test]
+    async fn initial_enable_tag_waits_until_the_whole_output_is_flushed() {
+        let (server, client) = UnixStream::pair().unwrap();
+        setsockopt(&server, SndBuf, &4096).unwrap();
+        let mut client = Async::new(client).unwrap();
+        let (port, output, closed) = channel();
+        let (requests, _incoming) = mpsc::channel(8);
+        let (events, deliveries) = mpsc::channel(8);
+        let executor = async_executor::Executor::new();
+        let transport = executor.spawn(run(1u64, server.into(), output, closed, requests, events));
+        executor
+            .run(async {
+                // Force a short write of the tagged output on a local socket.
+                // A real open/enable batch is much smaller than this fixture.
+                let mut bytes = wire::empty(wire::SERVER_PONG).repeat(16_384);
+                bytes.extend(wire::seat_opened("seat-test").unwrap());
+                bytes.extend(wire::empty(wire::SERVER_ENABLE_SEAT));
+                assert!(port.send(Output {
+                    permission: None,
+                    bytes: bytes.clone(),
+                    fd: None,
+                    tag: Some(7),
+                    quota: None,
+                }));
+                server_execution::timeout(Duration::from_secs(2), async {
+                    let mut observed = vec![0; bytes.len()];
+                    client.read_exact(&mut observed[..1]).await.unwrap();
+                    assert!(deliveries.try_recv().is_err());
+                    client.read_exact(&mut observed[1..]).await.unwrap();
+                    assert_eq!(observed, bytes);
+                    assert!(matches!(
+                        deliveries.recv().await,
+                        Some(Event::Delivered {
+                            connection: 1,
+                            tag: 7
+                        })
+                    ));
+                })
+                .await
+                .unwrap();
+                port.close.signal();
+                transport.await.unwrap();
+            })
+            .await;
+    }
+
     #[server_execution::test]
     async fn disable_ack_overtakes_unadmitted_policy_wait_without_reordering_normal_requests() {
         let (server, mut client) = UnixStream::pair().unwrap();
