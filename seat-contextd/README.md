@@ -51,7 +51,10 @@ not supported.
 - `seat-control`: bounded native control codec, SCM_RIGHTS transport and reusable
   shadow-context lifecycle; optional server-side async integration, no VT policy.
 - `linux-vt`: explicitly owned native VT thread and terminal lifecycle.
-- `seat-wrapper`: only `without-seat`, a synchronous sanitation exec worker;
+- `seat-wrapper`: synchronous exec workers. `with-device` opens a fresh managed
+  seatd stream and passes only `SEATD_FD` and `LIBSEAT_BACKEND=seatd` for seat
+  access. `without-seat` drops all seat capabilities. Either can opt in to
+  preserving a writable Dinit readiness pipe with `--keep-notify-fd`.
   not a sandbox and not a revocation mechanism for UID ACLs or existing FDs.
 
 Code extracted from Multiseatd retains its provenance in [SOURCE.md](SOURCE.md).
