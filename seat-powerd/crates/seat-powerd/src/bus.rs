@@ -366,6 +366,33 @@ async fn dispatch(
             let fd = unsafe { dbus::arg::OwnedFd::from_raw_fd(fd.into_raw_fd()) };
             Ok(m.method_return().append1(fd))
         }
+        "InhibitFor" if iface == SYSTEM => {
+            let (what, who, why, mode, original_uid, original_pid): (
+                String,
+                String,
+                String,
+                String,
+                u32,
+                u32,
+            ) = args(m)?;
+            let fd = state.borrow_mut().core.inhibit_for(
+                None,
+                identity.as_ref().unwrap(),
+                uid,
+                &what,
+                &who,
+                &why,
+                &mode,
+                Some((original_uid, original_pid)),
+            )?;
+            let fd = unsafe { dbus::arg::OwnedFd::from_raw_fd(fd.into_raw_fd()) };
+            Ok(m.method_return().append1(fd))
+        }
+        "ListInhibitorDetails" if iface == SYSTEM => {
+            args::<()>(m)?;
+            Ok(m.method_return()
+                .append1(state.borrow().core.inhibitor_details()))
+        }
         "ListInhibitors" => {
             args::<()>(m)?;
             Ok(m.method_return()

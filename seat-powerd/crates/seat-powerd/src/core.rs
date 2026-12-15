@@ -94,6 +94,7 @@ struct Inhibitor {
     delay: bool,
     who: String,
     why: String,
+    origin: (u32, u32), // Display metadata only; never used for authorization.
 }
 struct Transition {
     operation: Operation,
@@ -333,6 +334,29 @@ impl Core {
         why: &str,
         mode: &str,
     ) -> Result<OwnedFd> {
+        self.inhibit_for(access, identity, uid, what, who, why, mode, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn inhibit_for(
+        &mut self,
+        access: Option<Requester>,
+        identity: &Identity,
+        uid: u32,
+        what: &str,
+        who: &str,
+        why: &str,
+        mode: &str,
+        origin: Option<(u32, u32)>,
+    ) -> Result<OwnedFd> {
+        if origin.is_some() && (uid != 0 || access.is_some()) {
+            return Err(err(
+                "NotAuthorized",
+                "forwarded metadata requires System route",
+            ));
+        }
+        if origin.is_some_and(|(uid, pid)| uid == u32::MAX || pid == 0 || pid > i32::MAX as u32) {
+            return Err(err("InvalidArgument", "invalid inhibitor origin"));
+        }
         if self.inhibitors.len() >= 4096 {
             return Err(err("LimitExceeded", "inhibitor limit"));
         }
@@ -381,6 +405,7 @@ impl Core {
                 delay,
                 who: who.into(),
                 why: why.into(),
+                origin: origin.unwrap_or((uid, identity.requester.pid)),
             },
         );
         self.changed = true;
@@ -395,6 +420,21 @@ impl Core {
                     i.who.clone(),
                     i.why.clone(),
                     if i.delay { "delay" } else { "block" }.into(),
+                )
+            })
+            .collect()
+    }
+    pub fn inhibitor_details(&self) -> Vec<(String, String, String, String, u32, u32)> {
+        self.inhibitors
+            .values()
+            .map(|i| {
+                (
+                    category_string(i.what),
+                    i.who.clone(),
+                    i.why.clone(),
+                    if i.delay { "delay" } else { "block" }.into(),
+                    i.origin.0,
+                    i.origin.1,
                 )
             })
             .collect()

@@ -37,6 +37,8 @@
       <method name="Reboot"/>
       <method name="PowerOffWithFlags"><arg name="flags" type="t" direction="in"/></method>
       <method name="Inhibit"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="holder" type="h" direction="out"/></method>
+      <method name="InhibitFor"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="original_uid" type="u" direction="in"/><arg name="original_pid" type="u" direction="in"/><arg name="holder" type="h" direction="out"/></method>
+      <method name="ListInhibitorDetails"><arg type="a(ssssuu)" direction="out"/></method>
       <method name="ListInhibitors"><arg type="a(ssss)" direction="out"/></method>
       <method name="ListBacklights"><arg type="a(ssssuu)" direction="out"/></method>
       <method name="GetBrightness"><arg type="s" direction="in"/><arg type="u" direction="out"/><arg type="u" direction="out"/></method>

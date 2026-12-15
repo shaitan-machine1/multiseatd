@@ -56,6 +56,10 @@ without a context. `PowerOffWithFlags(16)` bypasses shutdown blocks, not delays;
 zero means ordinary poweroff and no other bits are supported. This
 check applies even when addressed through a different alias or unique bus name.
 Root inhibitors follow their returned FD lifetime, not desktop context lifetime.
+A trusted root front end can pass its authenticated caller's UID and PID to
+`InhibitFor`; these are display metadata in System `ListInhibitorDetails`,
+not credentials used by seat-powerd. Direct Access and System holds report
+the credentials of the opener.
 
 `lib-seat-power` is the synchronous Rust implementation. `lib-seat-power-c` is
 only its C ABI, installed as libseat_power.so and seat-power.h. Neither starts a
