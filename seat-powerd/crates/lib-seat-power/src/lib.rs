@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 pub const BUS_NAME: &str = "org.SGLogin.SeatPowerd";
-pub const SYSTEM_NAME: &str = "org.SGLogin.SeatPowerd.System";
 pub const OBJECT_PATH: &str = "/org/SGLogin/SeatPowerd";
 pub const OBSERVER: &str = "org.SGLogin.SeatPowerd.Observer";
 pub const ACCESS: &str = "org.SGLogin.SeatPowerd.Access";
@@ -109,7 +108,14 @@ pub struct Backlight {
     pub maximum: u32,
 }
 pub type BacklightRecord = (String, String, String, String, u32, u32);
-pub type InhibitorRecord = (String, String, String, String);
+/// (what, who, why, mode, original UID, original PID)
+pub type InhibitorRecord = (String, String, String, String, u32, u32);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Inhibitors {
+    pub system: Vec<InhibitorRecord>,
+    pub access: Vec<InhibitorRecord>,
+}
 pub const SKIP_INHIBITORS: u64 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -294,12 +300,16 @@ impl Client {
         }
         Ok(owned)
     }
-    pub fn list_inhibitors(&self) -> Result<Vec<InhibitorRecord>> {
-        let (v,): (Vec<InhibitorRecord>,) = self.call("ListInhibitors", ())?;
-        if v.len() > 4096 {
+    pub fn list_inhibitors(&self) -> Result<Inhibitors> {
+        if self.mode != Mode::Root {
+            return Err(error("NotAuthorized", "System route required"));
+        }
+        let (system, access): (Vec<InhibitorRecord>, Vec<InhibitorRecord>) =
+            self.call("ListInhibitors", ())?;
+        if system.len() + access.len() > 4096 {
             Err(error("LimitExceeded", "oversized inhibitors"))
         } else {
-            Ok(v)
+            Ok(Inhibitors { system, access })
         }
     }
     pub fn snapshot(&self) -> Result<Snapshot> {

@@ -13,7 +13,7 @@ use dbus::{
 };
 use seat_power::{
     ACCESS, BUS_NAME, Event, OBJECT_PATH, OBSERVER, Operation, SKIP_INHIBITORS, SYSTEM,
-    SYSTEM_NAME, SYSTEM_PATH, Snapshot,
+    SYSTEM_PATH, Snapshot,
 };
 use std::{
     cell::RefCell,
@@ -95,14 +95,12 @@ impl Bus {
             Duration::from_secs(2),
             self.connection.clone(),
         );
-        for name in [BUS_NAME, SYSTEM_NAME] {
-            let (result,): (u32,) = proxy
-                .method_call("org.freedesktop.DBus", "RequestName", (name, 4u32))
-                .await
-                .map_err(io::Error::other)?;
-            if result != 1 {
-                return Err(io::Error::other("power bus name is already owned"));
-            }
+        let (result,): (u32,) = proxy
+            .method_call("org.freedesktop.DBus", "RequestName", (BUS_NAME, 4u32))
+            .await
+            .map_err(io::Error::other)?;
+        if result != 1 {
+            return Err(io::Error::other("power bus name is already owned"));
         }
         Ok(())
     }
@@ -388,15 +386,10 @@ async fn dispatch(
             let fd = unsafe { dbus::arg::OwnedFd::from_raw_fd(fd.into_raw_fd()) };
             Ok(m.method_return().append1(fd))
         }
-        "ListInhibitorDetails" if iface == SYSTEM => {
+        "ListInhibitors" if iface == SYSTEM => {
             args::<()>(m)?;
-            Ok(m.method_return()
-                .append1(state.borrow().core.inhibitor_details()))
-        }
-        "ListInhibitors" => {
-            args::<()>(m)?;
-            Ok(m.method_return()
-                .append1(state.borrow().core.list_inhibitors()))
+            let rows = state.borrow().core.list_inhibitors();
+            Ok(m.method_return().append2(rows.system, rows.access))
         }
         "ListBacklights" => {
             args::<()>(m)?;

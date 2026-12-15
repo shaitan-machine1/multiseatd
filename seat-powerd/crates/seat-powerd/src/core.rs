@@ -7,7 +7,7 @@ use seat_control::{
     Operation as Control, Requester, Status,
     lifecycle::{Association, Contexts, Lease, ServiceLifetime},
 };
-use seat_power::{Event, InhibitorRecord, Operation, Snapshot};
+use seat_power::{Event, Inhibitors, Operation, Snapshot};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -411,33 +411,23 @@ impl Core {
         self.changed = true;
         Ok(holder.into())
     }
-    pub fn list_inhibitors(&self) -> Vec<InhibitorRecord> {
-        self.inhibitors
-            .values()
-            .map(|i| {
-                (
-                    category_string(i.what),
-                    i.who.clone(),
-                    i.why.clone(),
-                    if i.delay { "delay" } else { "block" }.into(),
-                )
-            })
-            .collect()
-    }
-    pub fn inhibitor_details(&self) -> Vec<(String, String, String, String, u32, u32)> {
-        self.inhibitors
-            .values()
-            .map(|i| {
-                (
-                    category_string(i.what),
-                    i.who.clone(),
-                    i.why.clone(),
-                    if i.delay { "delay" } else { "block" }.into(),
-                    i.origin.0,
-                    i.origin.1,
-                )
-            })
-            .collect()
+    pub fn list_inhibitors(&self) -> Inhibitors {
+        let mut rows = Inhibitors::default();
+        for i in self.inhibitors.values() {
+            let group = match i.owner {
+                Owner::Root => &mut rows.system,
+                Owner::Access(_) => &mut rows.access,
+            };
+            group.push((
+                category_string(i.what),
+                i.who.clone(),
+                i.why.clone(),
+                if i.delay { "delay" } else { "block" }.into(),
+                i.origin.0,
+                i.origin.1,
+            ));
+        }
+        rows
     }
     fn reap_accesses(&mut self) {
         let dead: Vec<_> = self

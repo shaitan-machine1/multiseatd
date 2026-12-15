@@ -22,7 +22,6 @@
     <method name="CanReboot"><arg type="s" direction="out"/></method>
     <method name="Suspend"/><method name="PowerOff"/><method name="Reboot"/>
     <method name="Inhibit"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="holder" type="h" direction="out"/></method>
-    <method name="ListInhibitors"><arg type="a(ssss)" direction="out"/></method>
     <method name="ListBacklights"><arg type="a(ssssuu)" direction="out"/></method>
     <method name="GetBrightness"><arg name="id" type="s" direction="in"/><arg name="current" type="u" direction="out"/><arg name="maximum" type="u" direction="out"/></method>
     <method name="SetBrightness"><arg name="id" type="s" direction="in"/><arg name="value" type="u" direction="in"/><arg name="actual" type="u" direction="out"/></method>
@@ -38,8 +37,10 @@
       <method name="PowerOffWithFlags"><arg name="flags" type="t" direction="in"/></method>
       <method name="Inhibit"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="holder" type="h" direction="out"/></method>
       <method name="InhibitFor"><arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/><arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="original_uid" type="u" direction="in"/><arg name="original_pid" type="u" direction="in"/><arg name="holder" type="h" direction="out"/></method>
-      <method name="ListInhibitorDetails"><arg type="a(ssssuu)" direction="out"/></method>
-      <method name="ListInhibitors"><arg type="a(ssss)" direction="out"/></method>
+      <method name="ListInhibitors">
+        <arg name="system" type="a(ssssuu)" direction="out"/>
+        <arg name="access" type="a(ssssuu)" direction="out"/>
+      </method>
       <method name="ListBacklights"><arg type="a(ssssuu)" direction="out"/></method>
       <method name="GetBrightness"><arg type="s" direction="in"/><arg type="u" direction="out"/><arg type="u" direction="out"/></method>
       <method name="SetBrightness"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="out"/></method>

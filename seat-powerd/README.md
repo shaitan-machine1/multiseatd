@@ -51,15 +51,19 @@ live grant; a second open is Busy. Disabled contexts retain authorization.
 Final service FD close, opener death, context closure or manager connection
 loss removes its inhibitors, but does not cancel accepted machine operations.
 
-UID0 uses `org.SGLogin.SeatPowerd.System` at `/org/SGLogin/SeatPowerd/System`
-without a context. `PowerOffWithFlags(16)` bypasses shutdown blocks, not delays;
-zero means ordinary poweroff and no other bits are supported. This
-check applies even when addressed through a different alias or unique bus name.
-Root inhibitors follow their returned FD lifetime, not desktop context lifetime.
-A trusted root front end can pass its authenticated caller's UID and PID to
-`InhibitFor`; these are display metadata in System `ListInhibitorDetails`,
-not credentials used by seat-powerd. Direct Access and System holds report
-the credentials of the opener.
+All interfaces use the well-known bus name `org.SGLogin.SeatPowerd`.
+UID0 uses the `org.SGLogin.SeatPowerd.System` interface at
+`/org/SGLogin/SeatPowerd/System` without a context. The UID check also applies
+when addressing the bus connection by its unique name. `PowerOffWithFlags(16)`
+bypasses shutdown blocks, not delays; zero is ordinary poweroff and other bits
+are unsupported. Root inhibitors follow their FD lifetime, not desktop context
+lifetime. With `InhibitFor`, a trusted root front end can pass its authenticated
+caller's UID and PID as display metadata, not as authorization credentials.
+Direct Access and System holds report their opener's credentials.
+
+Only `System.ListInhibitors()` returns individual holds: first the System array,
+then the Access array, both with `(what, who, why, mode, uid, pid)` rows. Holds
+created via `InhibitFor` are System holds regardless of the reported UID.
 
 `lib-seat-power` is the synchronous Rust implementation. `lib-seat-power-c` is
 only its C ABI, installed as libseat_power.so and seat-power.h. Neither starts a
@@ -88,8 +92,8 @@ handle-* inhibitor is accepted. The control socket defaults to
 `/run/seat-powerd/control.sock`. The socket can accept connections before the
 power D-Bus routes are ready. Supervisors can pass `--ready-fd FD` with an
 inherited write-only pipe (FD >= 3); the daemon writes one newline and closes
-it after initialization and after claiming both `org.SGLogin.SeatPowerd` and
-`org.SGLogin.SeatPowerd.System`. Startup failure does not send a notification.
+it after initialization and after claiming `org.SGLogin.SeatPowerd`.
+Startup failure does not send a notification.
 A powerd restart invalidates held inhibitors.
 
 Suspend uses kernel mem, optional kernel-default/s2idle/deep, and one wakeup-count

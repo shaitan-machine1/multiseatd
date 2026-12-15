@@ -7,7 +7,9 @@ use dbus::{
     message::MatchRule,
 };
 use seat_control::{Operation as Control, Requester, lifecycle::Association};
-use seat_power::{ACCESS, BUS_NAME, Capability, Client, Event, Mode, OBJECT_PATH, Operation};
+use seat_power::{
+    ACCESS, BUS_NAME, Capability, Client, Event, Mode, OBJECT_PATH, Operation, SYSTEM, SYSTEM_PATH,
+};
 use seat_powerd::{
     backlight::Catalog,
     bus::{Bus, State},
@@ -212,6 +214,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(root.capability(Operation::Suspend)?, Capability::Yes);
     assert!(root.request(Operation::Suspend).is_err());
     assert_eq!(observer.snapshot()?.block_inhibited, "sleep");
+    let rows = root.list_inhibitors()?;
+    assert_eq!(
+        rows.system,
+        vec![(
+            "sleep".into(),
+            "fixture".into(),
+            "hold".into(),
+            "block".into(),
+            0,
+            std::process::id()
+        )]
+    );
+    assert!(rows.access.is_empty());
+    assert!(
+        p.method_call::<(), _, _, _>(ACCESS, "ListInhibitors", ())
+            .is_err()
+    );
     let duplicate = block.try_clone()?;
     drop(block);
     assert_eq!(observer.snapshot()?.block_inhibited, "sleep");
@@ -235,12 +254,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Inhibit",
         ("shutdown", "fixture", "lifetime", "block"),
     )?;
+    let system = c.with_proxy(BUS_NAME, SYSTEM_PATH, Duration::from_secs(2));
+    let (forwarded,): (dbus::arg::OwnedFd,) = system.method_call(
+        SYSTEM,
+        "InhibitFor",
+        (
+            "shutdown",
+            "fixture",
+            "forwarded",
+            "delay",
+            1000u32,
+            4321u32,
+        ),
+    )?;
+    let rows = root.list_inhibitors()?;
+    assert_eq!(
+        rows.system,
+        vec![(
+            "shutdown".into(),
+            "fixture".into(),
+            "forwarded".into(),
+            "delay".into(),
+            1000,
+            4321
+        )]
+    );
+    assert_eq!(
+        rows.access,
+        vec![(
+            "shutdown".into(),
+            "fixture".into(),
+            "lifetime".into(),
+            "block".into(),
+            0,
+            std::process::id()
+        )]
+    );
+    drop(forwarded);
     drop(fd);
     assert_eq!(capability()?.0, "yes");
     drop(duplicate);
     assert!(capability().is_err());
     let _fd = open(std::process::id()).unwrap();
-    assert!(root.list_inhibitors()?.is_empty());
+    assert!(root.list_inhibitors()?.access.is_empty());
     drop(block);
     // Another process can hold the lifetime FD, but cannot keep a dead opener's
     // grant (or its inhibitor) alive.
@@ -254,13 +310,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     opener.stdout.as_mut().unwrap().read_exact(&mut [0])?;
     assert!(
         root.list_inhibitors()?
+            .access
             .iter()
             .any(|record| record.1 == "opener")
     );
     opener.kill()?;
     opener.wait()?;
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !root.list_inhibitors()?.is_empty() {
+    while !root.list_inhibitors()?.access.is_empty() {
         assert!(
             Instant::now() < deadline,
             "dead opener's inhibitor survived"
