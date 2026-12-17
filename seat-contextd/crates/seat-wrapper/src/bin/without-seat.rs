@@ -1,16 +1,13 @@
 use clap::Parser;
-use seat_context::launch;
-use std::{ffi::OsString, io};
+use seat_context::AUTHORITY_ENV;
+use std::{ffi::OsString, io, mem::size_of, os::fd::RawFd};
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Exec without inherited seat authority or device connections (not a sandbox)"
+    about = "Drop the marked seat authority FD and exec (not a sandbox)"
 )]
 struct Args {
-    /// Inherit the single writable readiness pipe named by NOTIFY_FD.
-    #[arg(long)]
-    keep_notify_fd: bool,
     #[arg(required = true, trailing_var_arg = true)]
     command: Vec<OsString>,
 }
@@ -23,11 +20,45 @@ fn main() {
 }
 
 fn run(args: Args) -> io::Result<()> {
-    seat_wrapper::prepare()?;
-    let notify = seat_wrapper::readiness_pipe(args.keep_notify_fd)?;
-    seat_wrapper::clear_seat_environment()?;
-    // SAFETY: this fresh executable is single-threaded and owns no nonstandard
-    // descriptors; inherited raw capabilities and all their duplicates are closed.
-    unsafe { launch::close_unlisted(notify.as_slice())? };
+    if let Some(value) = std::env::var_os(AUTHORITY_ENV) {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid SEAT_CONTEXTD_AUTHORITY_FD: expected an open Unix stream FD above stdio",
+            )
+        };
+        let value = value.to_str().ok_or_else(invalid)?;
+        let fd = value.parse::<RawFd>().map_err(|_| invalid())?;
+        if fd <= 2 || fd.to_string() != value {
+            return Err(invalid());
+        }
+        for (option, expected) in [
+            (libc::SO_TYPE, libc::SOCK_STREAM),
+            (libc::SO_DOMAIN, libc::AF_UNIX),
+        ] {
+            let mut actual = 0i32;
+            let mut len = size_of::<i32>() as libc::socklen_t;
+            let result = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&mut actual as *mut i32).cast(),
+                    &mut len,
+                )
+            };
+            if result < 0 || len as usize != size_of::<i32>() || actual != expected {
+                return Err(invalid());
+            }
+        }
+        // No other thread can reuse the validated number. Do not close any
+        // unrelated FD, including readiness, or mutate its environment marker.
+        unsafe {
+            if libc::close(fd) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            std::env::remove_var(AUTHORITY_ENV);
+        }
+    }
     Err(seat_wrapper::exec(&args.command))
 }

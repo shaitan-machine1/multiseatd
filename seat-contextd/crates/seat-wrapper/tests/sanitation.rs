@@ -1,7 +1,12 @@
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::{
+    net::{UnixDatagram, UnixStream},
+    process::CommandExt,
+};
 use std::process::{Command, Stdio};
+
+const AUTHORITY: &str = "SEAT_CONTEXTD_AUTHORITY_FD";
 
 fn pipe() -> (std::fs::File, OwnedFd) {
     let mut fds = [-1; 2];
@@ -14,73 +19,95 @@ fn pipe() -> (std::fs::File, OwnedFd) {
     }
 }
 
-#[test]
-fn preserves_explicit_readiness_pipe_but_not_seat_stream() {
-    let (mut reader, writer) = pipe();
-    let (authority, _peer) = UnixStream::pair().unwrap();
-    let w = writer.as_raw_fd();
-    let a = authority.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_without-seat"));
-    command
-        .args([
-            "--keep-notify-fd",
-            "--",
-            "sh",
-            "-ec",
-            concat!(
-                "test \"$NOTIFY_FD\" = 9; test -z \"${SEAT_CONTEXTD_AUTHORITY_FD+x}\"; ",
-                "test -z \"${SEATD_FD+x}\"; test -z \"${LIBSEAT_BACKEND+x}\"; ",
-                "test ! -e /proc/self/fd/70; printf '\\n' >&9"
-            ),
-        ])
+fn command(script: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_without-seat"));
+    cmd.args(["--", "sh", "-ec", script])
+        .env_remove(AUTHORITY)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .env("NOTIFY_FD", "9")
-        .env("SEAT_CONTEXTD_AUTHORITY_FD", "70")
-        .env("SEATD_FD", "70")
-        .env("LIBSEAT_BACKEND", "seat-contextd");
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(a, 70) < 0 || libc::dup2(w, 9) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // If pipe2 allocated fd 9 itself, dup2 was a no-op.
-            if libc::fcntl(9, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn preserve(src: RawFd, dst: RawFd) -> io::Result<()> {
+    if unsafe { libc::dup2(src, dst) } < 0 || unsafe { libc::fcntl(dst, libc::F_SETFD, 0) } < 0 {
+        return Err(io::Error::last_os_error());
     }
-    let output = command.output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    drop(writer);
-    let mut greeting = String::new();
-    reader.read_to_string(&mut greeting).unwrap();
-    assert_eq!(greeting, "\n");
+    Ok(())
 }
 
 #[test]
-fn rejects_socket_disguised_as_readiness_pipe() {
-    let (socket, _peer) = UnixStream::pair().unwrap();
-    let s = socket.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_without-seat"));
-    command
-        .args(["--keep-notify-fd", "--", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .env("NOTIFY_FD", "70");
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(s, 70) < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
+fn only_drops_marked_stream() {
+    for marked in [false, true] {
+        let (mut reader, writer) = pipe();
+        let (authority, _peer) = UnixStream::pair().unwrap();
+        let (unrelated, _other_peer) = UnixStream::pair().unwrap();
+        let w = writer.as_raw_fd();
+        let a = authority.as_raw_fd();
+        let u = unrelated.as_raw_fd();
+        let mut cmd = command(concat!(
+            "test \"$NOTIFY_FD\" = 9; test -z \"${SEAT_CONTEXTD_AUTHORITY_FD+x}\"; ",
+            "test \"$SEATD_FD\" = 71; test \"$LIBSEAT_BACKEND\" = seatd; test \"$SEATD_SOCK\" = ignored; ",
+            "test -S /proc/self/fd/71; ",
+            "if test \"$MARKED\" = yes; then test ! -e /proc/self/fd/70; else test -S /proc/self/fd/70; fi; ",
+            "printf '\\n' >&9"
+        ));
+        cmd.env("NOTIFY_FD", "9")
+            .env("SEATD_FD", "71")
+            .env("SEATD_SOCK", "ignored")
+            .env("LIBSEAT_BACKEND", "seatd")
+            .env("MARKED", if marked { "yes" } else { "no" });
+        if marked {
+            cmd.env(AUTHORITY, "70");
+        }
+        unsafe {
+            cmd.pre_exec(move || {
+                preserve(a, 70)?;
+                preserve(u, 71)?;
+                preserve(w, 9)
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        drop(writer);
+        let mut greeting = String::new();
+        reader.read_to_string(&mut greeting).unwrap();
+        assert_eq!(greeting, "\n");
     }
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid NOTIFY_FD pipe"));
+}
+
+#[test]
+fn rejects_invalid_authority() {
+    let (_reader, writer) = pipe();
+    let (datagram, _peer) = UnixDatagram::pair().unwrap();
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for (marker, fd) in [
+        ("", None),
+        ("+70", None),
+        ("070", None),
+        ("-1", None),
+        ("2", None),
+        ("70", None),
+        ("70", Some(writer.as_raw_fd())),
+        ("70", Some(datagram.as_raw_fd())),
+        ("70", Some(tcp.as_raw_fd())),
+    ] {
+        let mut cmd = command("exit 90");
+        cmd.env(AUTHORITY, marker);
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(fd) = fd {
+                    preserve(fd, 70)?;
+                } else {
+                    libc::close(70);
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{marker:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid SEAT_CONTEXTD_AUTHORITY_FD")
+        );
+    }
 }

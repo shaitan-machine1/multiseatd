@@ -47,8 +47,12 @@ or unrelated processes. A trusted entrypoint retains the authority and can
 delegate only to other explicitly trusted processes. For ordinary children,
 including applications started via activation, strip both the authority FD
 and its environment marker. Close-on-exec alone does not remove the marker.
-For example, greetd can run Cage as the trusted command and launch ReGreet
-through `without-seat` so the UI receives greeter IPC but no seat authority.
+A trusted entrypoint can use `without-seat` to close the single FD named by
+`SEAT_CONTEXTD_AUTHORITY_FD` and remove its marker before exec. An unset
+marker is a no-op; an invalid or non-Unix-stream FD is an error. This helper
+preserves all unrelated descriptors and variables (including readiness and
+backend markers), and does not find or close duplicate capabilities. The
+entrypoint must not delegate unmarked authority or device FDs to it.
 
 ## Obtain checked teardown before handoff
 
