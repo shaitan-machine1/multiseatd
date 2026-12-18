@@ -51,11 +51,22 @@ not supported.
 - `seat-control`: bounded native control codec, SCM_RIGHTS transport and reusable
   shadow-context lifecycle; optional server-side async integration, no VT policy.
 - `linux-vt`: explicitly owned native VT thread and terminal lifecycle.
-- `seat-wrapper`: synchronous exec workers. `with-device` opens a fresh managed
-  seatd stream and passes only `SEATD_FD` and `LIBSEAT_BACKEND=seatd` for seat
-  access. `without-seat` drops all seat capabilities. Either can opt in to
-  preserving a writable Dinit readiness pipe with `--keep-notify-fd`.
-  not a sandbox and not a revocation mechanism for UID ACLs or existing FDs.
+- `seat-wrapper`: synchronous exec workers. `with-device -- COMMAND` opens a
+  fresh managed seatd stream, closes the marked authority FD, unsets its
+  marker, and sets `SEATD_FD` and `LIBSEAT_BACKEND=seatd`. `without-seat` only
+  drops the marked authority FD and marker. Both preserve unrelated inherited
+  FDs and environment, including Dinit readiness. Neither searches for
+  duplicate capabilities: trusted callers must not pass unmarked authority
+  or device FDs. These wrappers do not revoke UID ACLs or act as sandboxes.
+
+The optional `with-device` exec test uses Python with PyGObject, `dbus-daemon`,
+and a disposable mapped-root namespace. It does not use hardware or the host
+system bus. From the Cargo workspace root:
+
+```sh
+cargo build --locked -p seat-wrapper --bin with-device
+unshare -Urn python3 seat-contextd/tests/with-device.py target/debug/with-device
+```
 
 Code extracted from Multiseatd retains its provenance in [SOURCE.md](SOURCE.md).
 New project code is GPL-3.0-only; preserve the notices of imported code.
